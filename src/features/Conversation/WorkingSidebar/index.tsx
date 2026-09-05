@@ -1,8 +1,9 @@
+import type { SFSymbol } from '@lobechat/electron-client-ipc';
 import { nanoid } from '@lobechat/utils';
-import { ActionIcon, Flexbox, Icon, type IconProps, Skeleton } from '@lobehub/ui';
-import { type ContextMenuItem, type DropdownItem, DropdownMenu } from '@lobehub/ui/base-ui';
+import { Flexbox, Icon, type IconProps } from '@lobehub/ui';
+import { ActionIcon, type DropdownItem, DropdownMenu, Skeleton } from '@lobehub/ui/base-ui';
 import { SkillsIcon } from '@lobehub/ui/icons';
-import { createStaticStyles } from 'antd-style';
+import { createStaticStyles, cssVar } from 'antd-style';
 import {
   BoxesIcon,
   CheckIcon,
@@ -11,7 +12,6 @@ import {
   FileTextIcon,
   Globe2Icon,
   GlobeIcon,
-  LayoutDashboardIcon,
   MessageCircleIcon,
   PanelRightCloseIcon,
   PanelsTopLeftIcon,
@@ -23,6 +23,7 @@ import {
   XIcon,
 } from 'lucide-react';
 import {
+  Activity,
   lazy,
   memo,
   type ReactNode,
@@ -40,26 +41,31 @@ import { useActiveWorkspaceId } from '@/business/client/hooks/useActiveWorkspace
 import { DESKTOP_HEADER_ICON_SMALL_SIZE } from '@/const/layoutTokens';
 import { isDesktop } from '@/const/version';
 import { useRepoType } from '@/features/ChatInput/ControlBar/useRepoType';
+import SkeletonList from '@/features/NavPanel/components/SkeletonList';
+import { getPortalViewWidth } from '@/features/Portal/portalWidth';
 import TopicCommentsSidebar from '@/features/Portal/TopicComments/Sidebar';
 import RightPanel from '@/features/RightPanel';
 import { resolveTargetDeviceId } from '@/helpers/agentWorkingDirectory';
 import { resolveExecutionTarget } from '@/helpers/executionTarget';
 import { useIsGatewayModeEnabled } from '@/helpers/gatewayMode';
+import { useDeferredMount } from '@/hooks/useDeferredMount';
 import { useEffectiveAgencyConfig } from '@/hooks/useEffectiveAgencyConfig';
 import { useEffectiveWorkingDirectory } from '@/hooks/useEffectiveWorkingDirectory';
 import { useLocalStorageState } from '@/hooks/useLocalStorageState';
+import type { NativeContextMenuItem } from '@/libs/contextMenu/types';
 import { useAgentStore } from '@/store/agent';
 import { agentSelectors, chatConfigByIdSelectors } from '@/store/agent/selectors';
 import { useChatStore } from '@/store/chat';
-import { chatPortalSelectors } from '@/store/chat/selectors';
+import { chatPortalSelectors, portalThreadSelectors } from '@/store/chat/selectors';
 import { PortalViewType } from '@/store/chat/slices/portal/initialState';
+import { messageMapKey } from '@/store/chat/utils/messageMapKey';
 import { useElectronStore } from '@/store/electron';
 import { useGlobalStore } from '@/store/global';
 import { systemStatusSelectors } from '@/store/global/selectors';
-import { useUserStore } from '@/store/user';
-import { labPreferSelectors } from '@/store/user/selectors';
 
+import { type ComposerTarget, createComposerTarget, resolveThreadComposerTarget } from '../types';
 import Files from './Files';
+import { sidebarWidthBudget } from './fitsBesidePortal';
 import Overview from './Overview';
 import ResourcesSection from './ResourcesSection';
 import Review from './Review';
@@ -103,6 +109,38 @@ const styles = createStaticStyles(({ css }) => ({
     border-radius: 2px;
     object-fit: contain;
   `,
+  overviewBody: css`
+    overflow-y: auto;
+    min-height: 0;
+  `,
+  overviewHeader: css`
+    flex-shrink: 0;
+    padding-block: 6px;
+    padding-inline: 12px 8px;
+  `,
+  overviewPanel: css`
+    overflow: hidden;
+    flex-shrink: 0;
+    align-self: flex-start;
+
+    width: min(340px, calc(100% - 32px));
+    max-height: calc(100% - 32px);
+    margin: 16px;
+    border: 1px solid ${cssVar.colorBorderSecondary};
+    border-radius: 20px;
+
+    background: ${cssVar.colorBgContainer};
+    box-shadow: ${cssVar.boxShadowTertiary};
+  `,
+  overviewTitle: css`
+    overflow: hidden;
+    flex: 1;
+
+    font-size: 14px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  `,
   tabs: css`
     overflow-anchor: none;
     scrollbar-width: none;
@@ -132,6 +170,7 @@ const styles = createStaticStyles(({ css }) => ({
 const REVIEW_TREE_STORAGE_KEY = 'lobechat-review-tree';
 const OPEN_TABS_STORAGE_KEY = 'lobechat-working-sidebar-open-tabs-v1';
 const PINNED_TABS_STORAGE_KEY = 'lobechat-working-sidebar-pinned-tabs-v1';
+const MIN_PANEL_WIDTH = 300;
 const MAX_PANEL_WIDTH = 1200;
 // Two-pane Review (diff list + file-tree rail) is cramped below this.
 const TWO_PANE_MIN_WIDTH = 560;
@@ -153,37 +192,107 @@ const BROWSER_TAB_KEY = 'browser';
 const BROWSER_TAB_PREFIX = 'browser:';
 const isBrowserTab = (tab: string) => tab === BROWSER_TAB_KEY || tab.startsWith(BROWSER_TAB_PREFIX);
 
-const AgentWorkingSidebar = memo(() => {
+interface AgentWorkingSidebarProps {
+  /**
+   * Measured width of the row this sidebar shares with the conversation and the
+   * portal. Undefined until the layout has measured it.
+   */
+  availableWidth?: number;
+}
+
+const AgentWorkingSidebar = memo<AgentWorkingSidebarProps>(({ availableWidth }) => {
   const { t } = useTranslation(['chat', 'setting']);
+  // Keep the panel frame + tabs on the navigation commit; the pane contents
+  // mount in a deferred follow-up pass behind a skeleton.
+  const contentReady = useDeferredMount();
   const [
     storedWidth,
+    legacyPortalWidth,
+    portalWidths,
     updateSystemStatus,
     toggleRightPanel,
+    openWorkingSidebar,
     toggleTerminalPanel,
     setWorkingSidebarTab,
     showRightPanel,
+    showWorkingOverview,
     storedTab,
     tabRequest,
   ] = useGlobalStore((s) => [
     systemStatusSelectors.workingSidebarWidth(s),
+    systemStatusSelectors.portalWidth(s),
+    systemStatusSelectors.portalWidths(s),
     s.updateSystemStatus,
     s.toggleRightPanel,
+    s.openWorkingSidebar,
     s.toggleTerminalPanel,
     s.setWorkingSidebarTab,
     // Panel open/collapsed state (drives the `<RightPanel>` expand). Used to gate
     // the resources pane's document fetch so a collapsed sidebar doesn't pull the
     // full agent-document list into the conversation's initial batch.
     s.status.showRightPanel,
+    s.status.showWorkingOverview ?? !s.status.showRightPanel,
     s.status.workingSidebarTab,
     s.status.workingSidebarTabRequest,
   ]);
   const activeAgentId = useAgentStore((s) => s.activeAgentId);
   const workspaceId = useActiveWorkspaceId();
-  const [topicId, currentPortalView, openTopicComments] = useChatStore((s) => [
+  const [
+    topicId,
+    currentPortalView,
+    portalOpen,
+    openTopicComments,
+    portalThread,
+    chatAgentId,
+    chatGroupId,
+    chatThreadId,
+  ] = useChatStore((s) => [
     s.activeTopicId,
     chatPortalSelectors.currentView(s),
+    chatPortalSelectors.showStandalonePortal(s),
     s.openTopicComments,
+    portalThreadSelectors.portalCurrentThread(s),
+    s.activeAgentId,
+    s.activeGroupId,
+    s.activeThreadId,
   ]);
+  const composerTarget = useMemo<ComposerTarget>(() => {
+    if (!portalOpen || currentPortalView?.type !== PortalViewType.Thread) {
+      return createComposerTarget(
+        messageMapKey({
+          agentId: chatAgentId,
+          groupId: chatGroupId,
+          threadId: chatThreadId,
+          topicId,
+        }),
+      );
+    }
+
+    return resolveThreadComposerTarget({
+      contextKey: messageMapKey({
+        agentId: chatAgentId,
+        isNew: !currentPortalView.threadId,
+        scope: 'thread',
+        threadId: currentPortalView.threadId,
+        topicId,
+      }),
+      metadataResolved: !currentPortalView.threadId || !!portalThread,
+      sourceToolCallId: portalThread?.metadata?.sourceToolCallId,
+    });
+  }, [
+    chatAgentId,
+    chatGroupId,
+    chatThreadId,
+    currentPortalView,
+    portalOpen,
+    portalThread,
+    topicId,
+  ]);
+  const portalWidth = getPortalViewWidth({
+    legacyWidth: legacyPortalWidth,
+    viewType: currentPortalView?.type,
+    widths: portalWidths,
+  });
   const isChatMode = useAgentStore((s) =>
     activeAgentId ? chatConfigByIdSelectors.isChatModeById(activeAgentId)(s) : false,
   );
@@ -227,10 +336,8 @@ const AgentWorkingSidebar = memo(() => {
   const filesAvailable = !isChatMode && (isLocalExecution || isDeviceMode) && !!workingDirectory;
   const reviewAvailable = (isLocalExecution || isDeviceMode) && !!workingDirectory && !!repoType;
   const paramsAvailable = !isHetero;
-  // The in-app browser pages are renderer-retained Electron webviews — desktop only,
-  // and gated behind the Labs toggle while the feature matures.
-  const enableInAppBrowser = useUserStore(labPreferSelectors.enableInAppBrowser);
-  const browserAvailable = isDesktop && enableInAppBrowser;
+  // The in-app browser pages are renderer-retained Electron webviews — desktop only.
+  const browserAvailable = isDesktop;
   const terminalAvailable = isDesktop;
   // Must mint the same key the browser tools do (`sessionIdOf` in
   // builtin-tool-browser), or the user and the agent would be looking at two
@@ -319,6 +426,13 @@ const AgentWorkingSidebar = memo(() => {
     ? `topic:${topicId}`
     : `draft:${activeAgentId ?? 'default'}:${workingDirectory ?? 'none'}`;
   const pinnedTabsAgentKey = activeAgentId ?? 'default';
+  const defaultOpenedTabs = useMemo(
+    () =>
+      [filesAvailable ? 'files' : undefined, 'skills', isHetero ? undefined : 'documents'].filter(
+        (tab): tab is string => Boolean(tab) && isAvailableTab(tab!),
+      ),
+    [filesAvailable, isAvailableTab, isHetero],
+  );
   const [openTabsByContext, setOpenTabsByContext] = useLocalStorageState<Record<string, string[]>>(
     OPEN_TABS_STORAGE_KEY,
     {},
@@ -346,20 +460,31 @@ const AgentWorkingSidebar = memo(() => {
   const openedTabs = Array.from(
     new Set([
       ...pinnedTabs,
-      ...(openTabsByContext[openTabsContextKey] ?? []).filter(isAvailableTab),
+      ...(openTabsByContext[openTabsContextKey] ?? defaultOpenedTabs).filter(isAvailableTab),
       ...(requestedTab ? [requestedTab] : []),
     ]),
   );
   const openedTabsSignature = openedTabs.join('\0');
+  const [optimisticSelection, setOptimisticSelection] = useState<{
+    contextKey: string;
+    tab: string;
+  }>();
+  const previousStoredTabRef = useRef(storedTab);
+  const resolvedActiveTab: string =
+    storedTab && openedTabs.includes(storedTab) ? storedTab : (openedTabs[0] ?? 'overview');
+  const activeTab =
+    optimisticSelection?.contextKey === openTabsContextKey
+      ? optimisticSelection.tab
+      : resolvedActiveTab;
 
   const updateOpenedTabs = useCallback(
     (updater: (tabs: string[]) => string[]) => {
       setOpenTabsByContext((current) => ({
         ...current,
-        [openTabsContextKey]: updater(current[openTabsContextKey] ?? []),
+        [openTabsContextKey]: updater(current[openTabsContextKey] ?? defaultOpenedTabs),
       }));
     },
-    [openTabsContextKey, setOpenTabsByContext],
+    [defaultOpenedTabs, openTabsContextKey, setOpenTabsByContext],
   );
 
   const updatePinnedTabs = useCallback(
@@ -375,14 +500,16 @@ const AgentWorkingSidebar = memo(() => {
   const openTab = useCallback(
     (tab: string) => {
       if (tab !== 'overview' && !isAvailableTab(tab)) return;
+      if (tab !== activeTab) setOptimisticSelection({ contextKey: openTabsContextKey, tab });
       if (tab !== 'overview') {
         updateOpenedTabs((current) => (current.includes(tab) ? current : [...current, tab]));
+        openWorkingSidebar(tab);
       }
       if (tab === 'comments' && topicId && !isCurrentTopicComments) {
         openTopicComments(topicId);
         return;
       }
-      setWorkingSidebarTab(tab);
+      if (tab === 'overview') setWorkingSidebarTab(tab);
     },
     [
       isAvailableTab,
@@ -390,6 +517,9 @@ const AgentWorkingSidebar = memo(() => {
       openTopicComments,
       setWorkingSidebarTab,
       topicId,
+      activeTab,
+      openWorkingSidebar,
+      openTabsContextKey,
       updateOpenedTabs,
     ],
   );
@@ -400,20 +530,26 @@ const AgentWorkingSidebar = memo(() => {
     const tab =
       currentBrowserTabs.length === 0 ? BROWSER_TAB_KEY : `${BROWSER_TAB_PREFIX}${nanoid(8)}`;
     updateOpenedTabs((current) => [...current, tab]);
-    setWorkingSidebarTab(tab);
+    setOptimisticSelection({ contextKey: openTabsContextKey, tab });
+    openWorkingSidebar(tab);
     return tab;
   }, [
     browserAvailable,
     openTabsByContext,
     openTabsContextKey,
-    setWorkingSidebarTab,
+    openWorkingSidebar,
     updateOpenedTabs,
   ]);
 
-  const activeTab: string =
-    storedTab && (storedTab === 'overview' || openedTabs.includes(storedTab))
-      ? storedTab
-      : 'overview';
+  useEffect(() => {
+    if (previousStoredTabRef.current === storedTab) return;
+    previousStoredTabRef.current = storedTab;
+    setOptimisticSelection(undefined);
+  }, [storedTab]);
+
+  useEffect(() => {
+    setOptimisticSelection(undefined);
+  }, [availableTabsSignature, openTabsContextKey]);
 
   useEffect(() => {
     if (
@@ -470,10 +606,28 @@ const AgentWorkingSidebar = memo(() => {
       const removableTabs = new Set(tabs.filter((tab) => !pinnedTabsSet.has(tab)));
       if (removableTabs.size === 0) return;
 
-      updateOpenedTabs((current) => current.filter((tab) => !removableTabs.has(tab)));
-      if (removableTabs.has(activeTab)) setWorkingSidebarTab(fallbackTab);
+      const remainingTabs = openedTabs.filter((tab) => !removableTabs.has(tab));
+      updateOpenedTabs(() => remainingTabs);
+      if (removableTabs.has(activeTab)) {
+        const nextTab = remainingTabs.includes(fallbackTab)
+          ? fallbackTab
+          : (remainingTabs[0] ?? 'overview');
+        setOptimisticSelection({ contextKey: openTabsContextKey, tab: nextTab });
+        setWorkingSidebarTab(nextTab);
+      }
+      if (remainingTabs.length === 0) {
+        toggleRightPanel(false);
+      }
     },
-    [activeTab, pinnedTabsSet, setWorkingSidebarTab, updateOpenedTabs],
+    [
+      activeTab,
+      openedTabs,
+      openTabsContextKey,
+      pinnedTabsSet,
+      setWorkingSidebarTab,
+      toggleRightPanel,
+      updateOpenedTabs,
+    ],
   );
 
   const closeTab = useCallback((tab: string) => closeTabs([tab]), [closeTabs]);
@@ -495,7 +649,7 @@ const AgentWorkingSidebar = memo(() => {
     })
     .filter((tab): tab is SidebarTabDescriptor => Boolean(tab));
   const createTabContextMenuItems = useCallback(
-    (tab: string, index: number): ContextMenuItem[] => {
+    (tab: string, index: number): NativeContextMenuItem[] => {
       const pinned = pinnedTabsSet.has(tab);
       const leftTabs = openedTabs.slice(0, index);
       const rightTabs = openedTabs.slice(index + 1);
@@ -510,7 +664,8 @@ const AgentWorkingSidebar = memo(() => {
                 key: pinned ? 'unpin' : 'pin',
                 label: t(pinned ? 'workingPanel.tabs.unpin' : 'workingPanel.tabs.pin'),
                 onClick: () => (pinned ? unpinTab(tab) : pinTab(tab)),
-              } as ContextMenuItem,
+                sfSymbol: (pinned ? 'pin.slash' : 'pin') satisfies SFSymbol,
+              } as NativeContextMenuItem,
               { type: 'divider' as const },
             ]
           : []),
@@ -543,17 +698,6 @@ const AgentWorkingSidebar = memo(() => {
       ];
     },
     [closeTab, closeTabs, openedTabs, pinTab, pinnedTabsSet, t, unpinTab],
-  );
-  const overviewContextMenuItems = useMemo<ContextMenuItem[]>(
-    () => [
-      {
-        disabled: !openedTabs.some((tab) => !pinnedTabsSet.has(tab)),
-        key: 'closeOthers',
-        label: t('workingPanel.tabs.closeOthers'),
-        onClick: () => closeTabs(openedTabs),
-      },
-    ],
-    [closeTabs, openedTabs, pinnedTabsSet, t],
   );
   const tabsRef = useRef<HTMLDivElement>(null);
   const pendingTabFocusRef = useRef<string | undefined>(undefined);
@@ -637,6 +781,24 @@ const AgentWorkingSidebar = memo(() => {
   );
   const reviewTwoPane = activeTab === 'review' && reviewAvailable && showReviewTree;
   const displayWidth = reviewTwoPane ? Math.max(storedWidth, TWO_PANE_MIN_WIDTH) : storedWidth;
+  // Yield the row to conversation + portal when the three no longer fit. A
+  // stored width that merely outgrew the current row (the user dragged the
+  // panel out, or resized the window down) renders clamped instead of
+  // unmounting the whole panel — the sidebar disappears only when even its
+  // minimum width leaves no room for the conversation. Either way this only
+  // overrides the rendered state — `showRightPanel` keeps the user's own
+  // choice, so the sidebar comes back by itself once there is room again.
+  const minDisplayWidth = reviewTwoPane ? TWO_PANE_MIN_WIDTH : MIN_PANEL_WIDTH;
+  const widthBudget = sidebarWidthBudget({
+    availableWidth,
+    portalWidth: portalOpen ? portalWidth : 0,
+  });
+  const fits = widthBudget >= minDisplayWidth;
+  const overviewFits = widthBudget >= MIN_PANEL_WIDTH;
+  const renderWidth = Math.min(displayWidth, Math.max(widthBudget, minDisplayWidth));
+  // Also cap the drag range so releasing a drag can never persist a width that
+  // immediately fails the fit check and hides the panel.
+  const maxPanelWidth = Math.min(MAX_PANEL_WIDTH, Math.max(widthBudget, minDisplayWidth));
   const openMenuItems = useCallback((): DropdownItem[] => {
     const itemOf = (key: string): DropdownItem | undefined => {
       const tab = availableTabs.get(key);
@@ -720,192 +882,221 @@ const AgentWorkingSidebar = memo(() => {
     toggleTerminalPanel,
   ]);
 
-  return (
-    <RightPanel
-      stableLayout
-      collapseThreshold={320}
-      defaultWidth={displayWidth}
-      maxWidth={MAX_PANEL_WIDTH}
-      minWidth={300}
-      width={displayWidth}
-      onSizeChange={(size) => {
-        if (!size?.width) return;
-        // DraggablePanel emits width as a `"420px"` string on drag-stop; parse it so
-        // the controlled width actually updates (otherwise the panel snaps back).
-        const w = typeof size.width === 'string' ? Number.parseInt(size.width) : size.width;
-        if (!Number.isFinite(w) || w === storedWidth) return;
-        updateSystemStatus({ workingSidebarWidth: w });
-      }}
-    >
-      <Flexbox height={'100%'} width={'100%'}>
-        <Flexbox
-          horizontal
-          align={'center'}
-          className={styles.header}
-          gap={4}
-          height={44}
-          justify={'space-between'}
-          paddingInline={4}
-        >
-          <div className={styles.tabsArea}>
-            <div className={styles.tabs} ref={tabsRef}>
-              <WorkspaceTab
-                fixed
-                active={activeTab === 'overview'}
-                contextMenuItems={overviewContextMenuItems}
-                icon={LayoutDashboardIcon}
-                label={t('workingPanel.overview.title')}
-                tabKey={'overview'}
-                onSelect={() => openTab('overview')}
-              />
-              {displayedTabs.map((tab, index) => (
-                <WorkspaceTab
-                  active={activeTab === tab.key}
-                  closeLabel={t('workingPanel.tabs.close')}
-                  contextMenuItems={createTabContextMenuItems(tab.key, index)}
-                  icon={tab.icon}
-                  iconNode={tab.iconNode}
-                  key={tab.key}
-                  label={tab.label}
-                  pinned={pinnedTabsSet.has(tab.key)}
-                  pinnedLabel={t('workingPanel.tabs.pinned')}
-                  tabKey={tab.key}
-                  onClose={pinnedTabsSet.has(tab.key) ? undefined : () => closeTab(tab.key)}
-                  onSelect={() => openTab(tab.key)}
-                />
-              ))}
-            </div>
-            <DropdownMenu
-              items={openMenuItems}
-              placement={'bottomRight'}
-              onOpenChangeComplete={(open) => {
-                if (open) return;
-                if (pendingTabFocusRef.current) focusPendingTab();
-                else scrollActiveTabIntoView();
-              }}
-            >
-              <ActionIcon
-                className={styles.add}
-                icon={PlusIcon}
-                size={DESKTOP_HEADER_ICON_SMALL_SIZE}
-                title={t('workingPanel.openMenu.title')}
-              />
-            </DropdownMenu>
-          </div>
-          <ActionIcon
-            className={styles.close}
-            icon={PanelRightCloseIcon}
-            size={DESKTOP_HEADER_ICON_SMALL_SIZE}
-            onClick={() => toggleRightPanel(false)}
+  const overviewPanel = showWorkingOverview && overviewFits && (
+    <Flexbox className={styles.overviewPanel} role={'complementary'}>
+      <Flexbox
+        horizontal
+        align={'center'}
+        className={styles.overviewHeader}
+        gap={8}
+        justify={'space-between'}
+      >
+        <span className={styles.overviewTitle}>{t('workingPanel.overview.title')}</span>
+        <ActionIcon
+          aria-label={t('workingPanel.tabs.closePanel')}
+          icon={XIcon}
+          size={DESKTOP_HEADER_ICON_SMALL_SIZE}
+          title={t('workingPanel.tabs.closePanel')}
+          onClick={() => updateSystemStatus({ showWorkingOverview: false })}
+        />
+      </Flexbox>
+      <Flexbox className={styles.overviewBody}>
+        {!contentReady && <SkeletonList paddingBlock={8} paddingInline={8} rows={6} />}
+        {contentReady && (
+          <Overview
+            active
+            deviceId={remoteDeviceId}
+            environmentAvailable={filesystemEnvironmentAvailable}
+            repoType={environmentRepoType}
+            workingDirectory={environmentWorkingDirectory}
+            onOpenTab={openTab}
           />
-        </Flexbox>
-        <Flexbox className={styles.body} width={'100%'}>
-          <Flexbox className={activeTab === 'overview' ? styles.pane : styles.paneHidden}>
-            <Overview
-              active={Boolean(showRightPanel) && activeTab === 'overview'}
-              deviceId={remoteDeviceId}
-              environmentAvailable={filesystemEnvironmentAvailable}
-              repoType={environmentRepoType}
-              workingDirectory={environmentWorkingDirectory}
-              onOpenTab={openTab}
+        )}
+      </Flexbox>
+    </Flexbox>
+  );
+
+  return (
+    <>
+      {overviewPanel}
+      <RightPanel
+        stableLayout
+        collapseThreshold={320}
+        defaultWidth={renderWidth}
+        expand={Boolean(showRightPanel) && fits}
+        maxWidth={maxPanelWidth}
+        minWidth={MIN_PANEL_WIDTH}
+        style={!showRightPanel ? { visibility: 'hidden' } : undefined}
+        width={renderWidth}
+        onSizeChange={(size) => {
+          if (!size?.width) return;
+          // DraggablePanel emits width as a `"420px"` string on drag-stop; parse it so
+          // the controlled width actually updates (otherwise the panel snaps back).
+          const w = typeof size.width === 'string' ? Number.parseInt(size.width) : size.width;
+          if (!Number.isFinite(w) || w === storedWidth) return;
+          updateSystemStatus({ workingSidebarWidth: w });
+        }}
+      >
+        <Flexbox height={'100%'} width={'100%'}>
+          <Flexbox
+            horizontal
+            align={'center'}
+            className={styles.header}
+            gap={4}
+            height={44}
+            justify={'space-between'}
+            paddingInline={4}
+          >
+            <div className={styles.tabsArea}>
+              <div className={styles.tabs} ref={tabsRef}>
+                {displayedTabs.map((tab, index) => (
+                  <WorkspaceTab
+                    active={activeTab === tab.key}
+                    closeLabel={t('workingPanel.tabs.close')}
+                    contextMenuItems={createTabContextMenuItems(tab.key, index)}
+                    icon={tab.icon}
+                    iconNode={tab.iconNode}
+                    key={tab.key}
+                    label={tab.label}
+                    pinned={pinnedTabsSet.has(tab.key)}
+                    pinnedLabel={t('workingPanel.tabs.pinned')}
+                    tabKey={tab.key}
+                    onClose={pinnedTabsSet.has(tab.key) ? undefined : () => closeTab(tab.key)}
+                    onSelect={() => openTab(tab.key)}
+                  />
+                ))}
+              </div>
+              <DropdownMenu
+                items={openMenuItems}
+                placement={'bottomRight'}
+                onOpenChangeComplete={(open) => {
+                  if (open) return;
+                  if (pendingTabFocusRef.current) focusPendingTab();
+                  else scrollActiveTabIntoView();
+                }}
+              >
+                <ActionIcon
+                  className={styles.add}
+                  icon={PlusIcon}
+                  size={DESKTOP_HEADER_ICON_SMALL_SIZE}
+                  title={t('workingPanel.openMenu.title')}
+                />
+              </DropdownMenu>
+            </div>
+            <ActionIcon
+              className={styles.close}
+              icon={PanelRightCloseIcon}
+              size={DESKTOP_HEADER_ICON_SMALL_SIZE}
+              onClick={() => toggleRightPanel(false)}
             />
           </Flexbox>
-          {commentsAvailable && (
-            <Flexbox
-              className={activeTab === 'comments' ? styles.pane : styles.paneHidden}
-              style={{ overflow: 'hidden' }}
-            >
-              <TopicCommentsSidebar />
-            </Flexbox>
-          )}
-          {paramsAvailable && activeTab === 'params' && (
-            <Flexbox className={styles.pane}>
-              <Suspense
-                fallback={
-                  <Skeleton
-                    active
-                    className={styles.paramsLoading}
-                    paragraph={{ rows: 6 }}
-                    title={false}
-                  />
-                }
-              >
-                <ParamsSection />
-              </Suspense>
-            </Flexbox>
-          )}
-          {reviewAvailable && (
-            <Flexbox className={activeTab === 'review' ? styles.pane : styles.paneHidden}>
-              <Review
-                active={activeTab === 'review'}
-                deviceId={remoteDeviceId}
-                showTree={showReviewTree}
-                workingDirectory={workingDirectory}
-                onToggleTree={() => setShowReviewTree((v) => !v)}
-              />
-            </Flexbox>
-          )}
-          {filesAvailable && (
-            <Flexbox className={activeTab === 'files' ? styles.pane : styles.paneHidden}>
-              <Files deviceId={remoteDeviceId} workingDirectory={workingDirectory} />
-            </Flexbox>
-          )}
-          {browserAvailable &&
-            openedTabs.filter(isBrowserTab).map((tab) => {
-              const sessionId =
-                tab === BROWSER_TAB_KEY
-                  ? browserSessionId
-                  : `${browserSessionId}:tab:${tab.slice(BROWSER_TAB_PREFIX.length)}`;
+          <Flexbox className={styles.body} width={'100%'}>
+            {!contentReady && <SkeletonList paddingBlock={8} paddingInline={8} rows={6} />}
+            {contentReady && (
+              <>
+                {commentsAvailable && (
+                  <Flexbox
+                    className={activeTab === 'comments' ? styles.pane : styles.paneHidden}
+                    style={{ overflow: 'hidden' }}
+                  >
+                    <TopicCommentsSidebar />
+                  </Flexbox>
+                )}
+                {paramsAvailable && activeTab === 'params' && (
+                  <Flexbox className={styles.pane}>
+                    <Suspense
+                      fallback={<Skeleton.Text className={styles.paramsLoading} rows={6} />}
+                    >
+                      <ParamsSection />
+                    </Suspense>
+                  </Flexbox>
+                )}
+                {reviewAvailable && showRightPanel && fits && activeTab === 'review' && (
+                  <Flexbox className={styles.pane}>
+                    <Review
+                      active
+                      composerTarget={composerTarget}
+                      deviceId={remoteDeviceId}
+                      showTree={showReviewTree}
+                      workingDirectory={workingDirectory}
+                      onToggleTree={() => setShowReviewTree((v) => !v)}
+                    />
+                  </Flexbox>
+                )}
+                {filesAvailable && (
+                  <Activity mode={showRightPanel && activeTab === 'files' ? 'visible' : 'hidden'}>
+                    <Flexbox className={styles.pane}>
+                      <Files deviceId={remoteDeviceId} workingDirectory={workingDirectory} />
+                    </Flexbox>
+                  </Activity>
+                )}
+                {browserAvailable &&
+                  openedTabs.filter(isBrowserTab).map((tab) => {
+                    const sessionId =
+                      tab === BROWSER_TAB_KEY
+                        ? browserSessionId
+                        : `${browserSessionId}:tab:${tab.slice(BROWSER_TAB_PREFIX.length)}`;
 
-              return (
-                <Flexbox
-                  className={activeTab === tab ? styles.pane : styles.paneHidden}
-                  key={sessionId}
-                >
-                  <BrowserPane
-                    agentId={activeAgentId}
-                    sessionId={sessionId}
-                    onMetadataChange={(metadata) => {
-                      const metadataKey = `${openTabsContextKey}:${tab}`;
-                      setBrowserTabMetadata((current) =>
-                        current[metadataKey]?.faviconUrl === metadata.faviconUrl &&
-                        current[metadataKey]?.title === metadata.title &&
-                        current[metadataKey]?.url === metadata.url
-                          ? current
-                          : { ...current, [metadataKey]: metadata },
-                      );
-                    }}
-                  />
-                </Flexbox>
-              );
-            })}
-          {businessTabs.map((tab) => (
-            <Flexbox
-              className={activeTab === tab.key ? styles.pane : styles.paneHidden}
-              key={tab.key}
-            >
-              {tab.pane}
-            </Flexbox>
-          ))}
-          {['skills', ...(isHetero ? [] : ['documents', 'web'])].map((resourceTab) => (
-            <Flexbox
-              className={activeTab === resourceTab ? styles.pane : styles.paneHidden}
-              key={resourceTab}
-              width={'100%'}
-            >
-              <ResourcesSection
-                deviceId={remoteDeviceId}
-                enabled={showRightPanel && activeTab === resourceTab}
-                filter={resourceTab as 'skills' | 'documents' | 'web'}
-              />
-            </Flexbox>
-          ))}
-          <Flexbox className={activeTab === 'works' ? styles.pane : styles.paneHidden}>
-            <WorksSection active={showRightPanel && activeTab === 'works'} />
+                    return (
+                      <Flexbox
+                        className={activeTab === tab ? styles.pane : styles.paneHidden}
+                        key={sessionId}
+                      >
+                        <BrowserPane
+                          agentId={activeAgentId}
+                          composerTarget={composerTarget}
+                          sessionId={sessionId}
+                          onMetadataChange={(metadata) => {
+                            const metadataKey = `${openTabsContextKey}:${tab}`;
+                            setBrowserTabMetadata((current) =>
+                              current[metadataKey]?.faviconUrl === metadata.faviconUrl &&
+                              current[metadataKey]?.title === metadata.title &&
+                              current[metadataKey]?.url === metadata.url
+                                ? current
+                                : { ...current, [metadataKey]: metadata },
+                            );
+                          }}
+                        />
+                      </Flexbox>
+                    );
+                  })}
+                {businessTabs.map((tab) => (
+                  <Flexbox
+                    className={activeTab === tab.key ? styles.pane : styles.paneHidden}
+                    key={tab.key}
+                  >
+                    {tab.pane}
+                  </Flexbox>
+                ))}
+                {/* Resource/works panes stay mounted to keep their state, but hidden ones
+           go through Activity so their updates render at background priority
+           instead of blocking visible commits (BrowserPane must NOT move here —
+           hiding it would unmount the effects keeping its session alive). */}
+                {['skills', ...(isHetero ? [] : ['documents', 'web'])].map((resourceTab) => (
+                  <Activity
+                    key={resourceTab}
+                    mode={showRightPanel && activeTab === resourceTab ? 'visible' : 'hidden'}
+                  >
+                    <Flexbox className={styles.pane} width={'100%'}>
+                      <ResourcesSection
+                        deviceId={remoteDeviceId}
+                        enabled={showRightPanel && activeTab === resourceTab}
+                        filter={resourceTab as 'skills' | 'documents' | 'web'}
+                      />
+                    </Flexbox>
+                  </Activity>
+                ))}
+                <Activity mode={showRightPanel && activeTab === 'works' ? 'visible' : 'hidden'}>
+                  <Flexbox className={styles.pane}>
+                    <WorksSection active={showRightPanel && activeTab === 'works'} />
+                  </Flexbox>
+                </Activity>
+              </>
+            )}
           </Flexbox>
         </Flexbox>
-      </Flexbox>
-    </RightPanel>
+      </RightPanel>
+    </>
   );
 });
 

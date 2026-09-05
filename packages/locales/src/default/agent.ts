@@ -1,12 +1,16 @@
 export default {
   'channel.applicationId': 'Application ID / Bot Username',
   'channel.applicationIdHint': 'Unique identifier for your bot application.',
+  'channel.applicationIdInvalid.discord':
+    "Application ID must be the 17–20 digit ID on your Discord app's General Information page.",
   'channel.applicationIdPlaceholder': 'e.g. 1234567890',
   'channel.appSecret': 'App Secret',
   'channel.appSecretPlaceholder': 'Paste your app secret here',
   'channel.botToken': 'Bot Token / API Key',
   'channel.botTokenEncryptedHint': 'Token will be encrypted and stored securely.',
   'channel.botTokenHowToGet': 'How to get?',
+  'channel.botTokenInvalid.discord':
+    'This does not look like a Discord bot token. Reset and copy it from the Bot tab of your Discord app — it is three segments separated by dots.',
   'channel.botTokenPlaceholderExisting': 'Token is hidden for security',
   'channel.botTokenPlaceholderNew': 'Paste your bot token here',
   'channel.connectionConfig': 'Connection Configuration',
@@ -193,8 +197,11 @@ export default {
   'channel.openPlatform': 'Open Platform',
   'channel.platforms': 'Platforms',
   'channel.publicKey': 'Public Key',
-  'channel.publicKeyHint': 'Optional. Used to verify interaction requests from Discord.',
-  'channel.publicKeyPlaceholder': 'Required for interaction verification',
+  'channel.publicKeyHint':
+    "Used to verify interaction requests from Discord. A 64-character hex string on your app's General Information page.",
+  'channel.publicKeyInvalid':
+    "Public Key must be a 64-character hex string. Copy it from the Discord app's General Information page — not the OAuth URL, and not an API key.",
+  'channel.publicKeyPlaceholder': '64-character hex string',
   'channel.qq.appIdHint': 'Your QQ Bot App ID from QQ Open Platform',
   'channel.qq.description': 'Connect this agent to QQ for group chats and direct messages.',
   'channel.qq.webhookMigrationTitle': 'Consider migrating to WebSocket mode',
@@ -237,8 +244,9 @@ export default {
   'channel.slack.webhookMigrationTitle': 'Consider migrating to Socket Mode (WebSocket)',
   'channel.slack.webhookMigrationDesc':
     'Socket Mode provides real-time event delivery via WebSocket without exposing a public HTTP endpoint. To migrate, enable Socket Mode in your Slack app settings, generate an App-Level Token, then switch the Connection Mode to WebSocket in Advanced Settings.',
-  'channel.secretTokenHint': 'Optional. Used to verify webhook requests from Telegram.',
-  'channel.secretTokenPlaceholder': 'Optional secret for webhook verification',
+  'channel.secretTokenHint':
+    'Used to verify webhook requests from Telegram. Leave blank and LobeHub derives one for this bot — verification is always on.',
+  'channel.secretTokenPlaceholder': 'Leave blank to auto-generate',
   'channel.telegram.description': 'Connect this agent to Telegram for private and group chats.',
   'channel.testConnection': 'Test Connection',
   'channel.testFailed': 'Connection test failed',
@@ -363,8 +371,127 @@ export default {
   'channel.statusQueued': 'Queued',
   'channel.statusStarting': 'Starting',
 
+  'share.entry': 'Share this Agent',
+  'share.settings.limits.desc':
+    'Every visitor run is billed to your account, so these caps are what keep a shared link from running up your bill. They always apply — you can change the numbers, but not turn them off.',
+  'share.settings.limits.maxTopicsPerVisitor': 'Conversations per visitor',
+  'share.settings.limits.maxTopicsPerVisitorHint':
+    'How many separate conversations each signed-in visitor can start.',
+  'share.settings.limits.maxTurnsPerTopic': 'Turns per conversation',
+  'share.settings.limits.maxTurnsPerTopicHint':
+    'How many messages a visitor can send inside one conversation.',
+  'share.settings.limits.monthlySpendLimit': 'Monthly spend cap',
+  'share.settings.limits.monthlySpendLimitHint':
+    'Visitor runs stop once this month’s spend on this Agent reaches the cap.',
+  'share.settings.limits.title': 'Limits',
+  'share.settings.link.copied': 'Link copied',
+  'share.settings.link.copy': 'Copy link',
+  'share.settings.link.desc':
+    'Anyone signed in who has the link can chat with this Agent. Runs execute on your account.',
+  'share.settings.link.disableConfirmContent':
+    'Visitors lose access to the link right away. The link itself is kept, so turning sharing back on later republishes the exact same URL.',
+  'share.settings.link.disableConfirmOk': 'Turn off sharing',
+  'share.settings.link.disableConfirmTitle': 'Turn off sharing?',
+  'share.settings.link.offHint':
+    'Sharing is off. Turn it on to get a link you can hand out — turning it off again only pauses it, and the same link resumes whenever you turn it back on.',
+  'share.settings.link.publishDisabled':
+    'Sharing is not available on your account yet. You can still turn off a share you already published.',
+  'share.settings.link.slugError.invalid':
+    'Use lowercase letters, numbers and hyphens only, and don’t start or end with a hyphen.',
+  'share.settings.link.slugError.reserved': 'This word is reserved. Please pick another one.',
+  'share.settings.link.slugError.taken': 'This custom link is already taken.',
+  'share.settings.link.slugError.tooLong': 'Custom links can be at most 64 characters.',
+  'share.settings.link.slugError.tooShort': 'Custom links need at least 3 characters.',
+  'share.settings.link.slugHint':
+    '3–64 characters: lowercase letters, numbers and hyphens. Leave it empty to use the generated link.',
+  'share.settings.link.slugLabel': 'Custom link',
+  'share.settings.link.slugPlaceholder': 'my-agent',
+  'share.settings.link.slugSaved': 'Custom link updated',
+  'share.settings.link.title': 'Share link',
+  'share.settings.link.viewCount': '{{views}} views',
+  'share.settings.notice.desc':
+    'Visitors don’t just read this Agent — they run it. Every reply is generated on your account and charged to your balance, and the Agent acts with whatever access you grant below.',
+  'share.settings.notice.title': 'Visitors run this Agent on your account',
+  'share.settings.permissions.allowCreatorViewSessions': 'Let me read visitor conversations',
+  'share.settings.permissions.allowCreatorViewSessionsHint':
+    'Off by default: visitor conversations stay private to the visitor.',
+  'share.settings.permissions.allowReadMemory': 'Allow reading my memory',
+  'share.settings.permissions.allowReadMemoryHint':
+    'The Agent may draw on your long-term memory while answering a visitor.',
+  'share.settings.permissions.desc':
+    'What a visitor’s run may read, and what the visitor gets to see back.',
+  'share.settings.permissions.showErrorDetails': 'Show error details to visitors',
+  'share.settings.permissions.showErrorDetailsHint':
+    'Off by default: visitors see a generic failure notice instead of raw error text.',
+  'share.settings.permissions.showModelInfo': 'Show which model is used',
+  'share.settings.permissions.showModelInfoHint':
+    'Off by default: your model and provider choice stays hidden.',
+  'share.settings.permissions.title': 'Permissions',
+  'share.settings.title': 'Share Agent',
+  'share.settings.usage.conversations': 'Conversations',
+  'share.settings.usage.desc': 'What this share has attracted, and what it has cost you.',
+  'share.settings.usage.loadFailed': 'Usage could not be loaded',
+  'share.settings.usage.monthlySpend': 'This month’s spend',
+  'share.settings.usage.spendOfLimit': '${{spend}} of ${{limit}}',
+  'share.settings.usage.title': 'Usage',
+  'share.settings.usage.views': 'Visits',
+  'share.settings.usage.visitors': 'Visitors',
+  'share.settings.tools.desc':
+    'Only the tools you tick here can be called during a visitor run. Tools that could reach your device or local files are never offered.',
+  'share.settings.tools.apiNotAvailableToVisitors':
+    'This action can never be used in a shared run — it either needs your approval or is otherwise off-limits to visitors.',
+  'share.settings.tools.apiWritesOwnerData':
+    'Visitors can never write to your memory — this action stays off in shared runs.',
+  'share.settings.tools.availableGroup': 'Not granted · {{count}}',
+  'share.settings.tools.empty': 'This Agent has no tools that can be granted to visitors.',
+  'share.settings.tools.grantedEmpty':
+    'No tools granted yet — visitors get a plain chat. Pick from the list below to grant one.',
+  'share.settings.tools.grantedGroup': 'Granted to visitors · {{count}}',
+  'share.settings.tools.needsMemoryPermission':
+    'Also turn on “Allow reading my memory” above, or this tool stays inert for visitors.',
+  'share.settings.tools.notAvailableToVisitors':
+    'This tool can never be used in a shared run — visitor runs are blocked from your knowledge base and Agent files.',
+  'share.settings.tools.title': 'Tools visitors can use',
+  'share.settings.updateError': 'Could not save the change. Please try again.',
+  'share.visitor.access.backHome': 'Back to home',
+  'share.visitor.access.forbidden': "You don't have access to this shared agent.",
+  'share.visitor.access.notFound': 'This share link is no longer available.',
+  'share.visitor.access.signInCta': 'Sign in',
+  'share.visitor.access.signInDesc':
+    'Sign in to start chatting with this shared agent. Your conversations stay tied to your account.',
+  'share.visitor.access.signInTitle': 'Sign in to continue',
+  'share.visitor.errors.generic': 'Failed to send the message. Please try again.',
+  'share.visitor.errors.heterogeneousUnsupported':
+    "This shared agent isn't available for visitor chat yet. Please contact its owner.",
+  'share.visitor.errors.insufficientBudget':
+    'This shared agent has run out of budget. Please contact its owner.',
+  'share.visitor.errors.promptTooLong':
+    'Your message is too long. Please shorten it to {{max}} characters or fewer and try again.',
+  'share.visitor.errors.providerNotSupported':
+    'This shared agent is not available right now. Please contact its owner.',
+  'share.visitor.errors.sharingPaused':
+    'The owner has paused sharing, so new messages are turned off.',
+  'share.visitor.errors.spendLimit':
+    'This shared agent has reached its monthly usage limit set by its creator. It will be available again next month.',
+  'share.visitor.errors.stopFailed': "Couldn't stop the run. Please try again.",
+  'share.visitor.errors.topicLimit':
+    'You have reached the conversation limit on this shared agent.',
+  'share.visitor.errors.turnLimit':
+    'This conversation has reached its turn limit. Start a new conversation to continue.',
+  'share.visitor.errors.unavailable':
+    'This conversation is no longer available. Try switching to another topic or starting a new one.',
+  'share.visitor.input.placeholder': 'Message this shared agent…',
+  'share.visitor.input.send': 'Send',
+  'share.visitor.input.stop': 'Stop',
+  'share.visitor.privacyNotice':
+    'This conversation runs on the owner’s account and may be visible to them. Avoid sharing sensitive information.',
+  'share.visitor.topics.empty': 'No conversations yet',
+  'share.visitor.topics.new': 'New conversation',
+  'share.visitor.topics.title': 'Conversations',
+  'share.visitor.topics.untitled': 'Untitled conversation',
+
   'transfer.title': 'Move',
-  'transfer.copyTo': 'Copy to...',
+  'transfer.copyTo': 'Copy to…',
   'transfer.desc': 'Move this Agent to another Workspace or your personal account.',
   'transfer.button': 'Move',
   'transfer.selectTarget': 'Move Agent to',
@@ -378,6 +505,77 @@ export default {
   'transfer.confirm.chatGroups': 'Multi-agent group associations will be removed',
   'transfer.confirm.botChannels': 'Bot channel connections may need to be refreshed after moving',
   'transfer.success': 'Agent moved successfully',
-  'transfer.transferTo': 'Move to...',
+  'transfer.transferTo': 'Move to…',
+  'transfer.transferToMember': 'Transfer to member...',
   'transfer.error': 'Failed to move agent',
+  'transferRequest.accept': 'Accept',
+  'transferRequest.acceptedToast': 'Transfer complete',
+  'transferRequest.acceptedToastDesc': 'Transfer accepted — you are now the owner of “{{name}}”.',
+  'transferRequest.acceptedToastAction': 'Open',
+  'transferRequest.actionFailed':
+    'The request could not be updated. It may have already been resolved.',
+  'transferRequest.decline': 'Decline',
+  'transferRequest.declinedToast': 'Transfer declined',
+  'transferRequest.declinedToastDesc': '“{{name}}” stays with its current owner.',
+  'transferRequest.incomingDesc':
+    'Accepting makes you the owner of this agent. Its settings and everyone’s conversations stay untouched.',
+  'transferRequest.incomingTitle': '{{name}} wants to transfer this agent to you',
+  'transferRequest.itemIncoming': '{{name}} wants to transfer this to you',
+  'transferRequest.itemOutgoing': 'Waiting for {{name}} to accept',
+  'transferRequest.manifest.bots':
+    '{{count}} bot binding(s) ({{platforms}}) transfer with it, disabled until you re-enable them',
+  'transferRequest.manifest.cronJobs':
+    '{{count}} scheduled job(s) transfer with it, disabled until you re-enable them',
+  'transferRequest.manifest.deviceReset':
+    'Device bindings you cannot access will be reset on transfer',
+  'transferRequest.manifest.expertiseAdjust':
+    '{{count}} private expertise domain(s) adjust — agent-exclusive ones transfer to you, shared ones unbind',
+  'transferRequest.manifest.connectorsReset':
+    '{{count}} connector(s) will be disconnected — reauthorize them with your own account',
+  'transferRequest.manifest.knowledgeDetach':
+    '{{count}} knowledge base / file attachment(s) you cannot access will be detached',
+  'transferRequest.manifest.hiddenMember':
+    'This group references a private agent you cannot access — its owner must share it before you can accept',
+  'transferRequest.manifestInitiator.bots':
+    '{{count}} bot binding(s) ({{platforms}}) transfer with it, disabled until the new owner re-enables them',
+  'transferRequest.manifestInitiator.cronJobs':
+    '{{count}} scheduled job(s) transfer with it, disabled until the new owner re-enables them',
+  'transferRequest.manifestInitiator.groupsLeave':
+    'This private agent will leave {{count}} group(s) not owned by the recipient',
+  'transferRequest.manifestInitiator.projectsLeave':
+    'This private agent will leave {{count}} project(s) not owned by the recipient',
+  'transferRequest.manifestInitiator.deviceReset':
+    'Device bindings the new owner cannot access will be reset',
+  'transferRequest.manifestInitiator.expertiseAdjust':
+    '{{count}} private expertise domain(s) adjust — ones exclusive to this agent transfer with it, shared ones unbind',
+  'transferRequest.manifestInitiator.connectorsReset':
+    '{{count}} connector(s) will be disconnected — your credentials never transfer; the new owner reauthorizes with their own account',
+  'transferRequest.manifestInitiator.knowledgeDetach':
+    '{{count}} knowledge base / file attachment(s) the new owner cannot access will be detached',
+  'transferRequest.manifestInitiator.hiddenMember':
+    'This group references a private agent the recipient cannot access — they cannot accept until its owner shares it',
+  'transferRequest.manifestInitiator.tasksDetach':
+    '{{count}} task assignment(s) on this private agent (yours or other members’) will be detached',
+  'transferRequest.manifest.unavailable':
+    'The transfer summary could not be loaded. Retry to review it before accepting.',
+  'transferRequest.manifestInitiator.unavailable':
+    'The transfer summary could not be loaded. Retry to review it before sending the request.',
+  'transferRequest.manifestLoading': 'Checking what this transfer includes…',
+  'transferRequest.manifestRetry': 'Retry',
+  'transferRequest.manifestTitle': 'This transfer will include',
+  'transferRequest.outgoingDesc':
+    'Nothing changes until they respond. You can withdraw the request at any time.',
+  'transferRequest.outgoingTitle': 'Waiting for {{name}} to accept this transfer',
+  'transferRequest.modalTitle': 'Transfer to Member',
+  'transferRequest.outcomeOwnership': 'They become the owner once they accept',
+  'transferRequest.outcomeUntouched': 'Settings and everyone’s conversations stay untouched',
+  'transferRequest.outcomeWithdraw': 'You can withdraw the request anytime before they respond',
+  'transferRequest.recipientLabel': 'Transfer to',
+  'transferRequest.recipientPlaceholder': 'Select a workspace member...',
+  'transferRequest.resourceType.agent': 'Agent',
+  'transferRequest.resourceType.agentGroup': 'Group',
+  'transferRequest.someone': 'A workspace member',
+  'transferRequest.untitledResource': 'Untitled',
+  'transferRequest.withdraw': 'Withdraw',
+  'transferRequest.withdrawnToast': 'Transfer request withdrawn.',
 } as const;

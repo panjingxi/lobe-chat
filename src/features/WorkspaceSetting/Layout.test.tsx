@@ -10,11 +10,6 @@ vi.mock('@/features/NavHeader', () => ({
     React.createElement('header', undefined, children),
 }));
 
-vi.mock('@lobehub/ui', () => ({
-  Text: ({ children }: { children?: React.ReactNode }) =>
-    React.createElement(React.Fragment, undefined, children),
-}));
-
 vi.mock('./Container', () => ({
   default: ({ children }: { children?: React.ReactNode }) =>
     React.createElement('main', undefined, children),
@@ -35,7 +30,7 @@ vi.mock('./hooks/useCategory', () => ({
         { key: 'apikey', label: 'API Keys' },
         { key: 'service-model', label: 'Default Models' },
         { key: 'credential', label: 'Credentials' },
-        { key: 'stats', label: 'Stats' },
+        { key: 'statistics', label: 'Statistics' },
         { key: 'storage', label: 'Storage' },
         { key: 'usage', label: 'Usage' },
         { key: 'audit-log', label: 'Audit Log' },
@@ -66,13 +61,15 @@ describe('WorkspaceSettingsContentLayout', () => {
     ['apikey', 'API Keys'],
     ['service-model', 'Default Models'],
     ['credential', 'Credentials'],
-    ['stats', 'Stats'],
+    ['statistics', 'Statistics'],
     ['storage', 'Storage'],
     ['usage', 'Usage'],
   ])('renders the compact header for the %s tab', (tab, title) => {
     const html = renderLayout(tab);
 
-    expect(html).toContain(`<header>${title}</header>`);
+    expect(html).toMatch(
+      new RegExp(`<header>(?:(?!</header>).)*>${title}<(?:(?!<header>).)*</header>`),
+    );
     expect(html).toContain('<main><div>Page content</div></main>');
   });
 

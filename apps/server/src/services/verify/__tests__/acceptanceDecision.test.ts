@@ -4,32 +4,48 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AcceptanceService } from '../acceptanceService';
 
 const mocks = vi.hoisted(() => ({
+  attachToAcceptance: vi.fn(),
   findById: vi.fn(),
+  findOwnTopicById: vi.fn(),
+  findPolicyById: vi.fn(),
+  findReportByRun: vi.fn(),
+  findRunById: vi.fn(),
+  ensureForSubject: vi.fn(),
   listByAcceptance: vi.fn(),
   setDecision: vi.fn(),
   taskResolve: vi.fn(),
   updateStatus: vi.fn(),
+  updatePolicyStatus: vi.fn(),
 }));
 
 vi.mock('@/database/models/acceptance', () => ({
   AcceptanceModel: vi.fn(() => ({
+    ensureForSubject: mocks.ensureForSubject,
     findById: mocks.findById,
+    findPolicyById: mocks.findPolicyById,
+    updatePolicyStatus: mocks.updatePolicyStatus,
     updateStatus: mocks.updateStatus,
   })),
 }));
 vi.mock('@/database/models/verifyRun', () => ({
   VerifyRunModel: vi.fn(() => ({
+    attachToAcceptance: mocks.attachToAcceptance,
+    findById: mocks.findRunById,
     listByAcceptance: mocks.listByAcceptance,
     setDecision: mocks.setDecision,
   })),
 }));
 vi.mock('@/database/models/verifyCheckResult', () => ({ VerifyCheckResultModel: vi.fn() }));
 vi.mock('@/database/models/verifyEvidence', () => ({ VerifyEvidenceModel: vi.fn() }));
-vi.mock('@/database/models/verifyReport', () => ({ VerifyReportModel: vi.fn() }));
+vi.mock('@/database/models/verifyReport', () => ({
+  VerifyReportModel: vi.fn(() => ({ findByRun: mocks.findReportByRun })),
+}));
 vi.mock('@/database/models/task', () => ({
   TaskModel: vi.fn(() => ({ resolve: mocks.taskResolve })),
 }));
-vi.mock('@/database/models/topic', () => ({ TopicModel: vi.fn() }));
+vi.mock('@/database/models/topic', () => ({
+  TopicModel: vi.fn(() => ({ findOwnTopicById: mocks.findOwnTopicById })),
+}));
 vi.mock('@/database/models/document', () => ({ DocumentModel: vi.fn() }));
 vi.mock('@/server/services/task', () => ({ TaskService: vi.fn() }));
 
@@ -45,7 +61,36 @@ const acceptance = (status: string) => ({
 describe('AcceptanceService decision gating', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.findPolicyById.mockImplementation((...args) => mocks.findById(...args));
     mocks.listByAcceptance.mockResolvedValue([{ id: 'run-1', roundIndex: 1 }]);
+  });
+
+  it('creates a standalone acceptance without resolving a LobeHub task, topic, or document', async () => {
+    mocks.ensureForSubject.mockResolvedValue({ id: 'acc-standalone' });
+
+    await service().ensureForSubject('standalone', 'external-delivery-1', {
+      requirement: 'The external delivery works',
+      title: 'External delivery',
+    });
+
+    expect(mocks.taskResolve).not.toHaveBeenCalled();
+    expect(mocks.ensureForSubject).toHaveBeenCalledWith('standalone', 'external-delivery-1', {
+      metadata: { title: 'External delivery' },
+      projectId: null,
+      requirement: 'The external delivery works',
+    });
+  });
+
+  it('treats an agent-share visitor topic as a non-existent subject', async () => {
+    // findOwnTopicById excludes visitor topics, so it resolves null here even
+    // though the id exists as a raw row — the creator must not be able to
+    // attach an acceptance to a visitor's conversation.
+    mocks.findOwnTopicById.mockResolvedValue(undefined);
+
+    await expect(
+      service().ensureForSubject('topic', 'tpc-visitor-1', { requirement: 'The topic works' }),
+    ).rejects.toThrow('topic "tpc-visitor-1" not found in the current workspace');
+    expect(mocks.ensureForSubject).not.toHaveBeenCalled();
   });
 
   it.each(['pending', 'planned', 'verifying', 'repairing'])(
@@ -74,6 +119,41 @@ describe('AcceptanceService decision gating', () => {
     await expect(service().recomputeStatus('acc-1')).resolves.toBe('closed');
     expect(mocks.listByAcceptance).not.toHaveBeenCalled();
     expect(mocks.updateStatus).not.toHaveBeenCalled();
+  });
+
+  it.each(['accepted', 'closed'])(
+    'refuses to attach a new round after the acceptance is %s',
+    async (status) => {
+      mocks.findById.mockResolvedValue(acceptance(status));
+      mocks.findRunById.mockResolvedValue({ acceptanceId: null, id: 'run-2' });
+
+      await expect(service().attachRun('run-2', 'acc-1')).rejects.toThrow(`already been ${status}`);
+      expect(mocks.attachToAcceptance).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps an already-attached run idempotent after acceptance', async () => {
+    mocks.findById.mockResolvedValue(acceptance('accepted'));
+    const existing = { acceptanceId: 'acc-1', id: 'run-1', roundIndex: 1 };
+    mocks.findRunById.mockResolvedValue(existing);
+
+    await expect(service().attachRun('run-1', 'acc-1')).resolves.toBe(existing);
+    expect(mocks.attachToAcceptance).not.toHaveBeenCalled();
+  });
+
+  it('attaches a workspace task run through internal policy scope', async () => {
+    mocks.findPolicyById.mockResolvedValue(acceptance('planned'));
+    mocks.findRunById.mockResolvedValue({ acceptanceId: null, id: 'run-2' });
+    mocks.attachToAcceptance.mockResolvedValue({
+      acceptanceId: 'acc-1',
+      id: 'run-2',
+      roundIndex: 2,
+    });
+
+    await expect(service().attachPolicyRun('run-2', 'acc-1')).resolves.toMatchObject({
+      acceptanceId: 'acc-1',
+    });
+    expect(mocks.attachToAcceptance).toHaveBeenCalledWith('run-2', 'acc-1', undefined);
   });
 
   it.each(['delivered', 'errored'])('accepts a settled (%s) delivery', async (status) => {

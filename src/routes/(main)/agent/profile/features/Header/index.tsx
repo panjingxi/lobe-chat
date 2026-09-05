@@ -1,34 +1,36 @@
 import { isDesktop } from '@lobechat/const';
-import { getActivePluginIds } from '@lobechat/types';
-import { ActionIcon, DropdownMenu, Flexbox, Icon } from '@lobehub/ui';
-import { confirmModal, type ModalInstance } from '@lobehub/ui/base-ui';
+import { getActivePluginIds, type LobeAgentConfig } from '@lobechat/types';
+import { DropdownMenu, Flexbox, Icon } from '@lobehub/ui';
+import { ActionIcon, confirmModal, type ModalInstance, toast } from '@lobehub/ui/base-ui';
 import { cssVar } from 'antd-style';
 import isEqual from 'fast-deep-equal';
 import type { TFunction } from 'i18next';
 import {
-  BarChart3,
   BotMessageSquareIcon,
   Download,
   MoreHorizontal,
   Settings2Icon,
+  Share2Icon,
   Trash,
   UserRound,
+  UsersIcon,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useAgentTransferMenuItem } from '@/business/client/hooks/useAgentTransferMenuItem';
+import { useAgentTransferToMemberMenuItem } from '@/business/client/hooks/useAgentTransferToMemberMenuItem';
 import { useAuthorInfo } from '@/business/client/hooks/useAuthorInfo';
 import { useBusinessAgentImportMenuItem } from '@/business/client/hooks/useBusinessAgentImportMenuItem';
 import { useHasActiveWorkspace } from '@/business/client/hooks/useHasActiveWorkspace';
-import { message } from '@/components/AntdStaticMethods';
 import { DESKTOP_HEADER_ICON_SMALL_SIZE } from '@/const/layoutTokens';
 import AgentBreadcrumb from '@/features/AgentBreadcrumb';
+import AgentProfileTabs, { AGENT_PROFILE_TABS_CENTER_STYLE } from '@/features/AgentProfileTabs';
+import { useAgentShareSupported } from '@/features/AgentShareSettings/useAgentShareSupported';
 import NavHeader from '@/features/NavHeader';
 import { formatPageEditorInfoTime } from '@/features/PageEditor/formatPageEditorInfoTime';
 import AccessLevelTag from '@/features/ResourcePermission/AccessLevelTag';
 import { useResourceAccess } from '@/features/ResourcePermission/useResourceAccess';
-import { useResourcePermissionMenuItem } from '@/features/ResourcePermission/useResourcePermissionMenuItem';
 import ToggleRightPanelButton from '@/features/RightPanel/ToggleRightPanelButton';
 import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
 import { usePermission } from '@/hooks/usePermission';
@@ -37,6 +39,7 @@ import { agentSelectors, builtinAgentSelectors } from '@/store/agent/selectors';
 import { useGlobalStore } from '@/store/global';
 import { systemStatusSelectors } from '@/store/global/selectors';
 import { useHomeStore } from '@/store/home';
+import { getDeleteErrorMessageKey } from '@/utils/forbiddenError';
 import { sanitizeFileName } from '@/utils/sanitizeFileName';
 
 import { openAgentSettingsModal } from '../AgentSettings';
@@ -46,7 +49,7 @@ import AgentStatusTag from './AgentStatusTag';
 import AgentVersionReviewTag from './AgentVersionReviewTag';
 
 type HeaderTranslation = TFunction<
-  readonly ['setting', 'chat', 'file', 'common', 'spend'],
+  readonly ['setting', 'chat', 'file', 'common', 'agent'],
   undefined
 >;
 
@@ -100,12 +103,18 @@ const buildAgentProfileMarkdown = (params: {
 };
 
 const Header = memo(() => {
-  const { i18n, t } = useTranslation(['setting', 'chat', 'file', 'common', 'spend']);
+  const { i18n, t } = useTranslation(['setting', 'chat', 'file', 'common', 'agent']);
   const dateLocale = i18n?.resolvedLanguage || i18n?.language;
   const navigate = useWorkspaceAwareNavigate();
 
   const meta = useAgentStore(agentSelectors.currentAgentMeta, isEqual);
-  const config = useAgentStore(agentSelectors.currentAgentConfig, isEqual);
+  // `currentAgentConfig` is typed non-nullable but reads straight out of
+  // `agentMap`, so it IS undefined until the config lands. Reaching a profile by
+  // slug adds a resolution hop before that happens, which is long enough for the
+  // dependency array below to read `config.model` off nothing and drop the whole
+  // page into the error boundary.
+  const config = useAgentStore(agentSelectors.currentAgentConfig, isEqual) as
+    LobeAgentConfig | undefined;
   const systemRole = useAgentStore(agentSelectors.currentAgentSystemRole);
   const activeAgentId = useAgentStore((s) => s.activeAgentId);
   const isHeterogeneous = useAgentStore(agentSelectors.isCurrentAgentHeterogeneous);
@@ -119,6 +128,10 @@ const Header = memo(() => {
   // workspace-scoped LobeAI row. Builtin restrictions only prevent visibility
   // changes; they must not hide the independent General-access control.
   const showPermissionsEntry = hasActiveWorkspace && !!activeAgentId && visibility !== 'private';
+  // The Permission page also hosts the model / execution-environment policies,
+  // which a private workspace agent configures ahead of sharing — so its entry
+  // is wider than the member-access controls alone.
+  const showPermissionPageEntry = hasActiveWorkspace && !!activeAgentId;
   const [showAgentBuilderPanel, toggleAgentBuilderPanel, isStatusInit] = useGlobalStore((s) => [
     systemStatusSelectors.showAgentBuilderPanel(s),
     s.toggleAgentBuilderPanel,
@@ -141,14 +154,24 @@ const Header = memo(() => {
   // affordance must not be offered at all.
   const isBuiltinAgent = useAgentStore(builtinAgentSelectors.isBuiltinAgent(activeAgentId));
   const canManage = hasEditPermission && canManageResource && !isBuiltinAgent;
+  // Both halves, in the same order `ResourceConfigAccessGate` applies them: a
+  // role that cannot edit content is refused even where this agent's General
+  // Access says `edit`. Checking only the resource half would re-open the
+  // dead-end click for exactly that member.
+  const canConfigure = hasEditPermission && canEditResource;
 
   const handleDelete = useCallback(() => {
     if (!canManage || !activeAgentId) return;
     confirmModal({
       okButtonProps: { danger: true },
       onOk: async () => {
-        await removeAgent(activeAgentId);
-        message.success(t('confirmRemoveSessionSuccess', { ns: 'chat' }));
+        try {
+          await removeAgent(activeAgentId);
+        } catch (error) {
+          toast.error(t(getDeleteErrorMessageKey(error), { ns: 'common' }));
+          return;
+        }
+        toast.success(t('confirmRemoveSessionSuccess', { ns: 'chat' }));
         navigate('/');
       },
       title: t('confirmRemoveSessionItemAlert', { ns: 'chat' }),
@@ -162,11 +185,11 @@ const Header = memo(() => {
         : (editor?.getDocument('markdown') as string | null | undefined);
       const profileMarkdown = buildAgentProfileMarkdown({
         description: meta?.description,
-        model: config.model,
+        model: config?.model,
         // Pinned identifiers only — a disabled plugin shouldn't be advertised
         // as "enabled" in the exported markdown.
-        plugins: getActivePluginIds(config.plugins),
-        provider: config.provider,
+        plugins: getActivePluginIds(config?.plugins),
+        provider: config?.provider,
         systemRole: editorMarkdown ?? systemRole,
         t,
         tags: meta?.tags,
@@ -196,20 +219,27 @@ const Header = memo(() => {
         a.click();
         a.remove();
         URL.revokeObjectURL(url);
-        message.success(t('settingAgent.export.success', { ns: 'setting' }));
+        toast.success(t('settingAgent.export.success', { ns: 'setting' }));
       }
     } catch (error) {
       console.error('Failed to export agent profile markdown:', error);
-      message.error(t('settingAgent.export.error', { ns: 'setting' }));
+      toast.error(t('settingAgent.export.error', { ns: 'setting' }));
     }
-  }, [config.model, config.plugins, config.provider, editor, isHeterogeneous, meta, systemRole, t]);
+  }, [
+    config?.model,
+    config?.plugins,
+    config?.provider,
+    editor,
+    isHeterogeneous,
+    meta,
+    systemRole,
+    t,
+  ]);
 
   const importMenuItem = useBusinessAgentImportMenuItem(activeAgentId ?? undefined);
   const transferMenuItems = useAgentTransferMenuItem(activeAgentId ?? undefined, meta);
-  const memberPermissionMenuItem = useResourcePermissionMenuItem(
-    'agent',
-    showPermissionsEntry ? activeAgentId : undefined,
-  );
+  // Ownership handover to a workspace member — separate from the scope moves.
+  const transferToMemberItem = useAgentTransferToMemberMenuItem(activeAgentId ?? undefined, meta);
 
   const settingsModalRef = useRef<ModalInstance | null>(null);
   useEffect(
@@ -220,6 +250,16 @@ const Header = memo(() => {
     [],
   );
 
+  const { visible: shareVisible } = useAgentShareSupported(activeAgentId);
+  const canShareAgent = shareVisible === true && canConfigure;
+
+  // Share settings are a sibling tab of the profile group, not a popup — the
+  // shortcut just jumps to that tab.
+  const handleOpenShare = useCallback(() => {
+    if (!activeAgentId) return;
+    navigate(`/agent/${activeAgentId}/share`);
+  }, [activeAgentId, navigate]);
+
   const menuItems = useMemo(() => {
     const businessTransferMenuItems = transferMenuItems ?? [];
 
@@ -227,25 +267,32 @@ const Header = memo(() => {
       {
         // View/use-level members can't edit the agent config — keep the entry
         // visible but disabled (project convention: disabled, not hidden).
-        disabled: !canEditResource,
+        disabled: !canConfigure,
         icon: <Icon icon={Settings2Icon} />,
         key: 'advanced-settings',
         label: t('advancedSettings', { ns: 'setting' }),
         onClick: () => {
-          if (!canEditResource) return;
+          if (!canConfigure) return;
           settingsModalRef.current?.close();
           settingsModalRef.current = openAgentSettingsModal();
         },
       },
-      {
-        icon: <Icon icon={BarChart3} />,
-        key: 'usage-stats',
-        label: t('usageStats.entry', { ns: 'spend' }),
-        onClick: () => {
-          if (activeAgentId) navigate(`/agent/${activeAgentId}/stats`);
-        },
-      },
-      memberPermissionMenuItem,
+      showPermissionPageEntry
+        ? {
+            // Same gate the page itself applies (ResourceConfigAccessGate):
+            // without edit-level access it redirects straight back with a
+            // toast, so an enabled entry here is a click into a dead end.
+            // Disabled, not hidden — the member can still see the action exists.
+            disabled: !canConfigure,
+            icon: <Icon icon={UsersIcon} />,
+            key: 'permission',
+            label: t('permission.page.entry', { ns: 'setting' }),
+            onClick: () => {
+              if (!canConfigure) return;
+              if (activeAgentId) navigate(`/agent/${activeAgentId}/permission`);
+            },
+          }
+        : null,
       { type: 'divider' as const },
       {
         children: [
@@ -261,8 +308,11 @@ const Header = memo(() => {
       },
       importMenuItem ? { type: 'divider' as const } : null,
       importMenuItem,
-      businessTransferMenuItems.length > 0 ? { type: 'divider' as const } : null,
+      businessTransferMenuItems.length > 0 || transferToMemberItem
+        ? { type: 'divider' as const }
+        : null,
       ...businessTransferMenuItems,
+      transferToMemberItem,
       canManage ? { type: 'divider' as const } : null,
       canManage
         ? {
@@ -303,27 +353,29 @@ const Header = memo(() => {
   }, [
     activeAgentId,
     authorName,
-    canEditResource,
+    canConfigure,
     canManage,
     createdAt,
     dateLocale,
     handleExportMarkdown,
     handleDelete,
     isInbox,
-    memberPermissionMenuItem,
     navigate,
+    showPermissionPageEntry,
     t,
     importMenuItem,
     transferMenuItems,
+    transferToMemberItem,
   ]);
 
   return (
+    // `relative` anchors the absolutely-centered switcher below.
     <NavHeader
+      style={{ position: 'relative' }}
       left={
         <Flexbox horizontal align={'center'} gap={8}>
-          {activeAgentId && (
-            <AgentBreadcrumb agentId={activeAgentId} title={t('tab.profile', { ns: 'chat' })} />
-          )}
+          {/* No section title — the Segmented beside it names the current tab. */}
+          {activeAgentId && <AgentBreadcrumb agentId={activeAgentId} />}
           <AgentStatusTag />
           <AgentVersionReviewTag />
           <AgentForkTag />
@@ -335,6 +387,15 @@ const Header = memo(() => {
       }
       right={
         <Flexbox horizontal align={'center'} gap={4}>
+          {canShareAgent && (
+            <ActionIcon
+              icon={Share2Icon}
+              size={DESKTOP_HEADER_ICON_SMALL_SIZE}
+              title={t('share.entry', { ns: 'agent' })}
+              tooltipProps={{ placement: 'bottom' }}
+              onClick={handleOpenShare}
+            />
+          )}
           <DropdownMenu items={menuItems}>
             <ActionIcon icon={MoreHorizontal} size={DESKTOP_HEADER_ICON_SMALL_SIZE} />
           </DropdownMenu>
@@ -349,11 +410,18 @@ const Header = memo(() => {
         </Flexbox>
       }
       styles={{
+        // Center the switcher on the *header* midpoint, not within the leftover
+        // flex track between the left/right slots — those slots differ in width,
+        // so flex centering leaves unequal gaps (it reads as space-between, not
+        // centered). Absolute + translateX(-50%) makes the two gaps equal.
+        center: AGENT_PROFILE_TABS_CENTER_STYLE,
         left: {
           paddingInlineStart: 8,
         },
       }}
-    />
+    >
+      {activeAgentId && <AgentProfileTabs active={'profile'} agentId={activeAgentId} />}
+    </NavHeader>
   );
 });
 
