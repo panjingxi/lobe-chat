@@ -3,12 +3,16 @@
 import { defineFixtures, single } from './_helpers';
 
 export default defineFixtures({
-  identifier: 'lobe-page-agent',
+  identifier: 'builtin-page-agent',
   meta: {
     description: 'Page Agent inspector previews for document operations.',
     title: 'Page Agent',
   },
   apiList: [
+    {
+      description: 'Run a shell command against the current page.',
+      name: 'bash',
+    },
     {
       description: 'Initialize a new document with markdown content.',
       name: 'initPage',
@@ -31,6 +35,15 @@ export default defineFixtures({
     },
   ],
   fixtures: {
+    bash: single({
+      args: { command: "sed -i 's/Draft/Final/' /doc.xml" },
+      content: "/doc.xml: 1 modified, 0 inserted, 0 removed; changes await the user's review.",
+      pluginState: {
+        changed: true,
+        exitCode: 0,
+        success: true,
+      },
+    }),
     initPage: single({
       args: {
         markdown:

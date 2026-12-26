@@ -1,4 +1,4 @@
-import { ModalHost } from '@lobehub/ui/base-ui';
+import { ModalHost } from '@lobehub/ui';
 import { memo, type PropsWithChildren } from 'react';
 
 import BusinessAuthProvider from '@/business/client/BusinessAuthProvider';
@@ -21,7 +21,12 @@ interface AuthWorkerConfig {
   analyticsConfig: AnalyticsConfig;
   config: Pick<
     GlobalServerConfig,
-    'disableEmailPassword' | 'enableEmailVerification' | 'enableMagicLink' | 'oAuthSSOProviders'
+    | 'appOrigin'
+    | 'disableEmailPassword'
+    | 'enableEmailVerification'
+    | 'enableLegacyPasskey'
+    | 'enableMagicLink'
+    | 'oAuthSSOProviders'
   >;
   enableOIDC: boolean;
   featureFlags?: Partial<IFeatureFlags>;

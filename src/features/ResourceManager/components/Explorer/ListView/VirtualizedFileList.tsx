@@ -1,36 +1,78 @@
 import type { RefObject } from 'react';
-import { useCallback, useEffect, useRef } from 'react';
-import type { VirtuosoHandle } from 'react-virtuoso';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import type { ListRange, VirtuosoHandle } from 'react-virtuoso';
 import { Virtuoso } from 'react-virtuoso';
 
 import { useResourceManagerStore } from '@/features/ResourceManager/store';
 import { isExplorerItemSelected } from '@/features/ResourceManager/store/selectors';
+import { useDensityTokens } from '@/styles/density';
 import type { FileListItem } from '@/types/files';
 
 import { useExplorerSelectionActions } from '../hooks/useExplorerSelection';
 import FileListItemComponent from './ListItem';
-import { useExplorerInfiniteScroll } from './useExplorerInfiniteScroll';
+import type { ListColumnWidths } from './ListItem/constants';
+import {
+  ExplorerListFooter,
+  type ExplorerListFooterContext,
+  useExplorerInfiniteScroll,
+} from './useExplorerInfiniteScroll';
+
+const LIST_COMPONENTS = { Footer: ExplorerListFooter };
+
+/**
+ * Rows rendered beyond the viewport. The previous 2000px budget kept ~40
+ * off-screen interactive rows mounted, and every scroll step had to mount a
+ * matching batch, blocking the main thread long enough for a fling to outrun
+ * the rendered rows (a white list). Measured under 4x CPU throttling, a small
+ * margin keeps each step short; a deeper one (20 rows) made the blank frames
+ * worse, not better.
+ */
+const getIncreaseViewportBy = (rowHeight: number) => ({
+  bottom: rowHeight * 8,
+  top: rowHeight * 4,
+});
+
+/**
+ * Rows before the end at which the next page starts loading. Rendering margin
+ * and prefetch distance are separate on purpose: `endReached` alone only fires
+ * once the last row is rendered, which the small margin above would delay
+ * until the user is already at the bottom.
+ */
+const PREFETCH_ROWS = 20;
+
+const computeItemKey = (index: number, item: FileListItem | undefined) => item?.id ?? index;
 
 interface VirtualizedFileListProps {
-  columnWidths: {
-    date: number;
-    name: number;
-    size: number;
-    uploader: number;
-  };
+  allowReorder?: boolean;
+  columnWidths: ListColumnWidths;
   data: FileListItem[];
   hasMore: boolean;
-  showUploader?: boolean;
+  /**
+   * Viewport height. Defaults to the folder list's viewport-derived height; a
+   * consumer inside a sized flex container passes `'100%'` to fill it.
+   */
+  height?: string;
+  isWorkspace?: boolean;
+  /** Next-page loader; defaults to the folder list's. */
+  loadMore?: () => Promise<void>;
+  /** Failure of a page past the head, rendered as a retry row in the footer. */
+  loadMoreError?: unknown;
   virtuosoRef: RefObject<VirtuosoHandle | null>;
 }
 
 const VirtualizedFileList = ({
+  allowReorder = true,
   columnWidths,
   data,
   hasMore,
-  showUploader = true,
+  height = 'calc(100vh - 100px)',
+  loadMore,
+  loadMoreError,
+  isWorkspace = false,
   virtuosoRef,
 }: VirtualizedFileListProps) => {
+  const { listRowHeight } = useDensityTokens();
+  const increaseViewportBy = useMemo(() => getIncreaseViewportBy(listRowHeight), [listRowHeight]);
   const {
     clearSelectAllState,
     isItemSelectable,
@@ -39,18 +81,45 @@ const VirtualizedFileList = ({
     setSelectedFileIds,
     toggleItemSelection,
   } = useExplorerSelectionActions(data);
-  const { Footer, handleEndReached } = useExplorerInfiniteScroll({
+  const { footerContext, handleEndReached, prefetchMore } = useExplorerInfiniteScroll({
     columnWidths,
     dataLength: data.length,
     hasMore,
-    showUploader,
+    loadMore,
+    loadMoreError,
+    isWorkspace,
   });
+  const dataLength = data.length;
+  const handleRangeChanged = useCallback(
+    ({ endIndex }: ListRange) => {
+      if (hasMore && endIndex >= dataLength - PREFETCH_ROWS) void prefetchMore();
+    },
+    [dataLength, hasMore, prefetchMore],
+  );
   const dataRef = useRef<FileListItem[]>(data);
   const lastSelectedIndexRef = useRef<number | null>(null);
+  // The selection helpers are rebuilt whenever `data` changes (every page
+  // load). Reading them through a ref keeps `handleSelectionChange` — a prop of
+  // every row — stable, so loading a page no longer re-renders each mounted row.
+  const selectionActionsRef = useRef({
+    clearSelectAllState,
+    isItemSelectable,
+    setSelectedFileIds,
+    toggleItemSelection,
+  });
 
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
+
+  useLayoutEffect(() => {
+    selectionActionsRef.current = {
+      clearSelectAllState,
+      isItemSelectable,
+      setSelectedFileIds,
+      toggleItemSelection,
+    };
+  });
 
   useEffect(() => {
     return useResourceManagerStore.subscribe(
@@ -65,6 +134,9 @@ const VirtualizedFileList = ({
 
   const handleSelectionChange = useCallback(
     (id: string, checked: boolean, shiftKey: boolean, clickedIndex: number) => {
+      const { clearSelectAllState, isItemSelectable, setSelectedFileIds, toggleItemSelection } =
+        selectionActionsRef.current;
+
       if (shiftKey && lastSelectedIndexRef.current !== null && dataRef.current.length > 0) {
         clearSelectAllState();
 
@@ -88,20 +160,23 @@ const VirtualizedFileList = ({
 
       lastSelectedIndexRef.current = clickedIndex;
     },
-    [clearSelectAllState, isItemSelectable, setSelectedFileIds, toggleItemSelection],
+    [],
   );
 
   return (
-    <Virtuoso
-      components={{ Footer }}
+    <Virtuoso<FileListItem, ExplorerListFooterContext>
+      components={LIST_COMPONENTS}
+      computeItemKey={computeItemKey}
+      context={footerContext}
       data={data}
-      defaultItemHeight={48}
+      defaultItemHeight={listRowHeight}
       endReached={handleEndReached}
-      increaseViewportBy={{ bottom: 800, top: 1200 }}
-      initialItemCount={30}
-      overscan={48 * 5}
+      fixedItemHeight={listRowHeight}
+      increaseViewportBy={increaseViewportBy}
+      initialItemCount={Math.min(30, data.length)}
+      rangeChanged={handleRangeChanged}
       ref={virtuosoRef}
-      style={{ height: 'calc(100vh - 100px)' }}
+      style={{ height }}
       itemContent={useCallback(
         (index: number, item: FileListItem) => {
           if (!item) return null;
@@ -110,11 +185,11 @@ const VirtualizedFileList = ({
 
           return (
             <FileListItemComponent
+              allowReorder={allowReorder}
               columnWidths={columnWidths}
               index={index}
-              key={item.id}
+              isWorkspace={isWorkspace}
               selectable={selectable}
-              showUploader={showUploader}
               selected={
                 selectable &&
                 isExplorerItemSelected({
@@ -129,12 +204,13 @@ const VirtualizedFileList = ({
           );
         },
         [
+          allowReorder,
           columnWidths,
           handleSelectionChange,
           isItemSelectable,
           selectAllState,
           selectedFileIds,
-          showUploader,
+          isWorkspace,
         ],
       )}
     />

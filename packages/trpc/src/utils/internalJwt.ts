@@ -1,23 +1,69 @@
-import { randomUUID } from 'node:crypto';
-
 import debug from 'debug';
-import { importJWK, jwtVerify, SignJWT } from 'jose';
+import type { JWTVerifyOptions } from 'jose';
+import { decodeJwt, decodeProtectedHeader } from 'jose';
 
 import { authEnv } from '@/envs/auth';
+import { isIssuedByOidcService, issueToken, TOKEN_TYPES } from '@/libs/oidc-provider/issueToken';
+import { getVerificationKeys, verifyJwt as verifyWithKeys } from '@/libs/oidc-provider/tokenKeys';
+import { TokenKeysUnavailableError } from '@/libs/oidc-provider/tokenKeysError';
+import { countAcceptedToken } from '@/libs/oidc-provider/tokenUsage';
 
 const log = debug('lobe-internal-jwt');
 
-const INTERNAL_JWT_PURPOSE = 'lobe-internal-call';
-export const HETERO_OPERATION_JWT_ISSUER = 'urn:lobehub:internal';
-export const HETERO_OPERATION_JWT_AUDIENCE = 'urn:lobehub:hetero-operation';
-export const HETERO_OPERATION_JWT_PURPOSE = 'hetero-operation';
+export const {
+  audience: HETERO_OPERATION_JWT_AUDIENCE,
+  issuer: HETERO_OPERATION_JWT_ISSUER,
+  purpose: HETERO_OPERATION_JWT_PURPOSE,
+} = TOKEN_TYPES['hetero-operation'];
 
+/**
+ * `caller:act` lets the token act as its `sub` on ordinary user endpoints, for
+ * the `lh` commands an agent runs during a device run. It is accepted only
+ * while the operation is running and only in the operation's workspace (see
+ * `authorizeHeteroCallerToken`).
+ *
+ * `model:relay` lets a deployment's model relay accept the token as a run's
+ * credential for a model provider whose real credential stays on the server.
+ * Give it only to a token minted for that purpose, never with `caller:act`, so
+ * one exported from the run cannot reach anything but the relay.
+ *
+ * `tools:exec` lets the run search and execute its agent's LobeHub tools (the
+ * server-run builtins and connectors a native run of that agent gets) through
+ * the `lobehub_search` / `lobehub_exec` MCP tools, while the operation runs.
+ */
 export type HeteroOperationCapability =
-  'hetero:finish' | 'hetero:ingest' | 'hetero:intervention:read' | 'model:invoke';
+  | 'acceptance:evidence'
+  /** Post the run's own reply through `agentNotify.notify` (external agent runs). */
+  | 'agent:notify'
+  | 'caller:act'
+  | 'channel:message'
+  /**
+   * Only `channel.postMessage` to the run's Agent's owner (`userId: 'owner'`): what a share
+   * visitor's Channel run gets in place of `channel:message`, so it can pass word to the person
+   * who made the Agent without reaching anyone else.
+   */
+  | 'channel:owner'
+  | 'channel:post'
+  | 'channel:read'
+  | 'goal:manage'
+  | 'hetero:finish'
+  | 'hetero:ingest'
+  | 'hetero:intervention:read'
+  | 'model:invoke'
+  | 'model:relay'
+  | 'tools:exec'
+  /**
+   * Post a credential card in the run's own conversation (`vault.requestCredential`, a normal
+   * topic's `lh vault request`). The keys reach the agent's next run there, never this token.
+   */
+  | 'vault:request'
+  | 'work:write';
 
 export interface HeteroOperationJwtClaims {
   aud: typeof HETERO_OPERATION_JWT_AUDIENCE;
   capabilities: HeteroOperationCapability[];
+  /** `devices.deviceId` the run was dispatched to, when the token is bound to it. */
+  device_id?: string;
   exp: number;
   iat: number;
   iss: typeof HETERO_OPERATION_JWT_ISSUER;
@@ -30,76 +76,29 @@ export interface HeteroOperationJwtClaims {
   workspace_id?: string;
 }
 
-/**
- * Get RSA key pair from JWKS_KEY environment variable
- */
-const getJwksKey = () => {
-  const jwksString = authEnv.JWKS_KEY;
+const verifyJwt = async (token: string, options: JWTVerifyOptions) =>
+  verifyWithKeys(token, await getVerificationKeys(), options);
 
-  if (!jwksString) {
-    throw new Error('JWKS_KEY environment variable is not set');
-  }
-
-  const jwks = JSON.parse(jwksString);
-  const rsaKey = jwks.keys.find((key: any) => key.alg === 'RS256' && key.kty === 'RSA');
-
-  if (!rsaKey) {
-    throw new Error('No RS256 RSA key found in JWKS');
-  }
-
-  return rsaKey;
-};
-
-/**
- * Get RSA private key for signing
- */
-const getSigningKey = async () => {
-  const rsaKey = getJwksKey();
-
-  return {
-    key: await importJWK(rsaKey, 'RS256'),
-    kid: rsaKey.kid as string,
-  };
-};
-
-/**
- * Get RSA public key for verification
- */
-const getVerificationKey = async () => {
-  const privateRsaKey = getJwksKey();
-
-  // Create a "clean" JWK object containing only public key components
-  // The essential fields for RSA public key are: kty, n, e
-  const publicKeyJwk = {
-    alg: privateRsaKey.alg,
-    e: privateRsaKey.e,
-    kid: privateRsaKey.kid,
-    kty: privateRsaKey.kty,
-    n: privateRsaKey.n,
-    use: privateRsaKey.use,
-  };
-
-  // Remove any undefined fields to keep the object clean
-  Object.keys(publicKeyJwk).forEach(
-    (key) => (publicKeyJwk as any)[key] === undefined && delete (publicKeyJwk as any)[key],
-  );
-
-  return await importJWK(publicKeyJwk, 'RS256');
-};
+let reused: { expiresAt: number; issuedAt: number; token: string } | undefined;
 
 /**
  * Sign JWT for internal lambda → async calls
  * Uses JWKS private key with configurable expiration (default: 30s)
  * The JWT only proves the request is from lambda, payload is sent via LOBE_CHAT_AUTH_HEADER
+ *
+ * One from the OIDC service is used again during the first half of its lifetime, so that not every
+ * call asks for a token first. The rest is left for the call to arrive.
  */
 export const signInternalJWT = async (): Promise<string> => {
-  const { key, kid } = await getSigningKey();
+  const issue = () =>
+    issueToken('lobe-internal-call', { expires: authEnv.INTERNAL_JWT_EXPIRATION });
+  if (!isIssuedByOidcService()) return issue();
 
-  return new SignJWT({ purpose: INTERNAL_JWT_PURPOSE })
-    .setProtectedHeader({ alg: 'RS256', kid })
-    .setIssuedAt()
-    .setExpirationTime(authEnv.INTERNAL_JWT_EXPIRATION)
-    .sign(key);
+  if (reused && Date.now() < (reused.issuedAt + reused.expiresAt) / 2) return reused.token;
+  const issuedAt = Date.now();
+  const token = await issue();
+  reused = { expiresAt: decodeJwt(token).exp! * 1000, issuedAt, token };
+  return token;
 };
 
 /**
@@ -116,50 +115,50 @@ export const signInternalJWT = async (): Promise<string> => {
  */
 export const signUserJWT = async (
   userId: string,
-  expiration: string | number = '5m',
-): Promise<string> => {
-  const { key, kid } = await getSigningKey();
-
-  return new SignJWT({ purpose: 'cli-sandbox' })
-    .setProtectedHeader({ alg: 'RS256', kid })
-    .setSubject(userId)
-    .setIssuedAt()
-    .setExpirationTime(expiration)
-    .sign(key);
-};
+  expiration = '5m',
+  options?: { channelPostOperationId: string },
+): Promise<string> =>
+  issueToken('cli-sandbox', {
+    claims: { channel_post_operation_id: options?.channelPostOperationId },
+    expires: expiration,
+    subject: userId,
+  });
 
 /**
  * Sign a long-lived OIDC-compatible JWT for hetero-agent operations.
  * Claude Code / Codex tasks can run for hours; this 4-hour token prevents
- * heteroIngest / heteroFinish from returning 401 mid-execution.
+ * heteroIngest / heteroFinish from returning 401 mid-execution. A token with
+ * `caller:act` is refused on user endpoints as soon as its run ends, so the
+ * expiry only bounds a run that never ends.
  */
 export const signHeteroOperationJWT = async (params: {
   capabilities: HeteroOperationCapability[];
+  /** Bind the token to the device the run is dispatched to (`device_id`). */
+  deviceId?: string;
+  /**
+   * Token lifetime (a `jose` time span such as `'24h'`). Default `'4h'`. Only
+   * for a token every use of which re-checks that its operation is running,
+   * so a longer one still stops working when the run ends.
+   */
+  expiresIn?: string;
   model?: string;
   operationId: string;
   providerId?: string;
   userId: string;
   workspaceId?: string;
-}): Promise<string> => {
-  const { key, kid } = await getSigningKey();
-
-  return new SignJWT({
-    capabilities: params.capabilities,
-    ...(params.model ? { model: params.model } : {}),
-    operation_id: params.operationId,
-    ...(params.providerId ? { provider_id: params.providerId } : {}),
-    purpose: HETERO_OPERATION_JWT_PURPOSE,
-    ...(params.workspaceId ? { workspace_id: params.workspaceId } : {}),
-  })
-    .setProtectedHeader({ alg: 'RS256', kid })
-    .setIssuer(HETERO_OPERATION_JWT_ISSUER)
-    .setAudience(HETERO_OPERATION_JWT_AUDIENCE)
-    .setSubject(params.userId)
-    .setJti(randomUUID())
-    .setIssuedAt()
-    .setExpirationTime('4h')
-    .sign(key);
-};
+}): Promise<string> =>
+  issueToken('hetero-operation', {
+    claims: {
+      capabilities: params.capabilities,
+      device_id: params.deviceId,
+      model: params.model,
+      operation_id: params.operationId,
+      provider_id: params.providerId,
+      workspace_id: params.workspaceId,
+    },
+    expires: params.expiresIn ?? '4h',
+    subject: params.userId,
+  });
 
 /** @deprecated Use the operation-bound signer. */
 export const signOperationJwt = async (userId: string, operationId: string, workspaceId?: string) =>
@@ -185,10 +184,25 @@ export const validateHeteroOperationClaims = (
     typeof payload.exp !== 'number' ||
     !Array.isArray(capabilities) ||
     !capabilities.every((capability) =>
-      ['model:invoke', 'hetero:ingest', 'hetero:finish', 'hetero:intervention:read'].includes(
-        capability as string,
-      ),
+      [
+        'acceptance:evidence',
+        'agent:notify',
+        'caller:act',
+        'channel:message',
+        'channel:post',
+        'channel:read',
+        'goal:manage',
+        'model:invoke',
+        'model:relay',
+        'hetero:ingest',
+        'hetero:finish',
+        'hetero:intervention:read',
+        'tools:exec',
+        'vault:request',
+        'work:write',
+      ].includes(capability as string),
     ) ||
+    (payload.device_id !== undefined && typeof payload.device_id !== 'string') ||
     (payload.model !== undefined && typeof payload.model !== 'string') ||
     (payload.provider_id !== undefined && typeof payload.provider_id !== 'string') ||
     (payload.workspace_id !== undefined && typeof payload.workspace_id !== 'string')
@@ -203,14 +217,16 @@ export const validateHeteroOperationJWT = async (
   token: string,
 ): Promise<HeteroOperationJwtClaims | null> => {
   try {
-    const publicKey = await getVerificationKey();
-    const { payload } = await jwtVerify(token, publicKey, {
+    const { payload } = await verifyJwt(token, {
       algorithms: ['RS256'],
       audience: HETERO_OPERATION_JWT_AUDIENCE,
       issuer: HETERO_OPERATION_JWT_ISSUER,
     });
-    return validateHeteroOperationClaims(payload);
+    const claims = validateHeteroOperationClaims(payload);
+    if (claims) countAcceptedToken(payload, 'agent-callback');
+    return claims;
   } catch (error) {
+    if (error instanceof TokenKeysUnavailableError) throw error;
     log('Heterogeneous operation JWT validation failed: %O', error);
     return null;
   }
@@ -223,24 +239,129 @@ export const validateHeteroOperationJWT = async (
  * signer's personal principal. Minted ONLY after the server has verified the
  * requester is a workspace admin — the gateway trusts this signed claim.
  */
-export const signWorkspaceDeviceToken = async (workspaceId: string): Promise<string> => {
-  const { key, kid } = await getSigningKey();
+export const signWorkspaceDeviceToken = async (workspaceId: string): Promise<string> =>
+  issueToken('workspace-device-connect', {
+    claims: { workspace_id: workspaceId },
+    // This token is NOT revocable (the gateway verifies signature + purpose +
+    // principal only), so its TTL doubles as the worst-case window for a leaked
+    // token or a demoted owner's device. Keep it short — aligned with the 4h
+    // operation tokens. The CLI re-mints ahead of expiry (and re-checks owner via
+    // wsOwnerProcedure each time), so a long-lived connection rolls over without
+    // dropping; the TTL is a security bound, not a connection-lifetime limit.
+    expires: '4h',
+    subject: workspaceId,
+  });
 
-  return (
-    new SignJWT({ purpose: 'workspace-device-connect', workspace_id: workspaceId })
-      .setProtectedHeader({ alg: 'RS256', kid })
-      .setSubject(workspaceId)
-      .setIssuedAt()
-      // This token is NOT revocable (the gateway verifies signature + purpose +
-      // principal only), so its TTL doubles as the worst-case window for a leaked
-      // token or a demoted owner's device. Keep it short — aligned with the 4h
-      // operation tokens. The CLI re-mints ahead of expiry (and re-checks owner via
-      // wsOwnerProcedure each time), so a long-lived connection rolls over without
-      // dropping; the TTL is a security bound, not a connection-lifetime limit.
-      .setExpirationTime('4h')
-      .sign(key)
+/** A token with the time it expires, for callers that renew it. */
+const withExpiry = (token: string) => ({
+  expiresAt: new Date(decodeJwt(token).exp! * 1000).toISOString(),
+  token,
+});
+
+/**
+ * Sign the device gateway token of a managed cloud device. The gateway accepts
+ * it only for the connection whose `deviceId` equals `device_id`, and every
+ * server login verifier rejects its purpose. `sub` is the owning user, or the
+ * workspace for a workspace device (which also carries `workspace_id`, like
+ * {@link signWorkspaceDeviceToken}).
+ */
+export const signManagedDeviceToken = async (params: {
+  deviceId: string;
+  /** Lifetime in seconds. */
+  expiresIn: number;
+  sub: string;
+  workspaceId?: string;
+}): Promise<{ expiresAt: string; token: string }> =>
+  withExpiry(
+    await issueToken('managed-device', {
+      claims: { device_id: params.deviceId, workspace_id: params.workspaceId },
+      expires: `${params.expiresIn}s`,
+      subject: params.sub,
+    }),
   );
+
+/** Lifetime of a device exec token: it only has to reach `POST /api/exec/open`. */
+export const DEVICE_EXEC_TOKEN_TTL_SECONDS = 5 * 60;
+
+/**
+ * Sign the ticket a caller presents to the device gateway's `POST
+ * /api/exec/open`. Unlike {@link signWorkspaceDeviceToken}, whose principal is
+ * the whole workspace, it names the caller (`sub`) and is bound to one
+ * `device_id`: the gateway opens a session only on that device. Mint it ONLY
+ * after the caller passed the device's operate check (`assertDeviceOperable`),
+ * since the gateway cannot tell a private device from a public one.
+ */
+export const signDeviceExecToken = async (params: {
+  deviceId: string;
+  userId: string;
+  workspaceId?: string;
+}): Promise<{ expiresAt: string; token: string }> =>
+  withExpiry(
+    await issueToken('device-exec', {
+      claims: { device_id: params.deviceId, workspace_id: params.workspaceId },
+      expires: `${DEVICE_EXEC_TOKEN_TTL_SECONDS}s`,
+      subject: params.userId,
+    }),
+  );
+
+/** Device-only identity. This verifier is not an alternative to OIDC user authentication. */
+export interface ManagedDevicePrincipal {
+  deviceId: string;
+  expiresAt: number;
+  sub: string;
+  workspaceId?: string;
+}
+
+export const validateManagedDeviceJWT = async (
+  token: string,
+): Promise<ManagedDevicePrincipal | null> => {
+  try {
+    const { payload } = await verifyJwt(token, {
+      algorithms: ['RS256'],
+      requiredClaims: ['exp', 'sub', 'purpose', 'device_id'],
+    });
+    const { device_id: deviceId, exp, sub, workspace_id: workspaceId } = payload;
+    if (
+      payload.purpose !== TOKEN_TYPES['managed-device'].purpose ||
+      typeof exp !== 'number' ||
+      !Number.isFinite(exp) ||
+      typeof deviceId !== 'string' ||
+      !deviceId.trim() ||
+      deviceId.length > 64 ||
+      typeof sub !== 'string' ||
+      !sub.trim() ||
+      (workspaceId !== undefined && workspaceId !== sub)
+    )
+      return null;
+
+    countAcceptedToken(payload, 'managed-device');
+    return { deviceId, expiresAt: exp * 1000, sub, workspaceId };
+  } catch (error) {
+    if (error instanceof TokenKeysUnavailableError) throw error;
+    // JOSE/configuration errors may contain the received token or key material.
+    return null;
+  }
 };
+
+/**
+ * Sign the one-shot token that opens a tunnel link.
+ *
+ * The device gateway verifies the signature and reads `sub` (plus an optional
+ * `workspace_id`) to decide whether the caller owns the tunnel. The token is
+ * only the *entry ticket*: the gateway immediately exchanges it for a session
+ * cookie scoped to that tunnel hostname, so it is minted at click time and
+ * expires quickly. A tunnel link is not a public share link — opening it from
+ * elsewhere requires an authenticated LobeHub session to mint a fresh token.
+ */
+export const signTunnelAccessToken = async (params: {
+  userId: string;
+  workspaceId?: string;
+}): Promise<string> =>
+  issueToken('tunnel-access', {
+    claims: { workspace_id: params.workspaceId },
+    expires: '10m',
+    subject: params.userId,
+  });
 
 /**
  * Long-lived operation token for an agent run dispatched to a WORKSPACE device.
@@ -267,22 +388,108 @@ export const validateInternalJWT = async (token: string): Promise<boolean> => {
   try {
     log('Validating internal JWT token');
 
-    const publicKey = await getVerificationKey();
-
-    const { payload } = await jwtVerify(token, publicKey, {
+    const { payload } = await verifyJwt(token, {
       algorithms: ['RS256'],
     });
 
     // Verify this is an internal call token, not a user's OIDC token
-    if (payload.purpose !== INTERNAL_JWT_PURPOSE) {
-      log('JWT purpose mismatch: expected %s, got %s', INTERNAL_JWT_PURPOSE, payload.purpose);
+    const { purpose } = TOKEN_TYPES['lobe-internal-call'];
+    if (payload.purpose !== purpose) {
+      log('JWT purpose mismatch: expected %s, got %s', purpose, payload.purpose);
       return false;
     }
+    countAcceptedToken(payload, 'internal-call');
 
     log('Internal JWT validation successful');
     return true;
   } catch (error) {
-    log('Internal JWT validation failed: %O', error);
+    if (error instanceof TokenKeysUnavailableError) throw error;
+    // Logged in production (not only under DEBUG): a rejected lambda → async
+    // call leaves its job unclaimed, and without the reason an expired token,
+    // a key missing after rotation and a bad signature all look the same.
+    console.warn('[internalJwt] rejected an internal call token:', describeRejection(token, error));
     return false;
   }
 };
+
+/** Why a token was rejected, from its public header and timing claims only. */
+const describeRejection = (token: string, error: unknown) => {
+  const reason = {
+    code: (error as { code?: unknown } | null)?.code,
+    message: error instanceof Error ? error.message : String(error),
+    now: Math.floor(Date.now() / 1000),
+  };
+  try {
+    const { exp, iat } = decodeJwt(token);
+    return { ...reason, exp, iat, kid: decodeProtectedHeader(token).kid };
+  } catch {
+    return reason;
+  }
+};
+
+/** A device callback ticket, deliberately unusable as a user/OIDC or agent-operation token. */
+export interface McpDeviceGrant {
+  apiName: string;
+  assistantMessageId: string;
+  deviceId: string;
+  identifier: string;
+  operationId: string;
+  toolCallId: string;
+  toolMessageId?: string;
+  userId: string;
+  workspaceId: string;
+}
+
+const MCP_DEVICE_GRANT = TOKEN_TYPES['mcp-device-callback'];
+const MAX_MCP_DEVICE_GRANT_MS = 15 * 60_000;
+
+export async function signMcpDeviceGrant(grant: McpDeviceGrant, deadline: number) {
+  const end = Math.min(deadline, Date.now() + MAX_MCP_DEVICE_GRANT_MS);
+  return issueToken('mcp-device-callback', {
+    claims: { grant: { ...grant, deadline: end } },
+    expires: new Date(end),
+    subject: grant.userId,
+  });
+}
+
+export async function validateMcpDeviceGrant(
+  token: string,
+): Promise<(McpDeviceGrant & { deadline: number }) | null> {
+  try {
+    const { payload } = await verifyJwt(token, {
+      algorithms: ['RS256'],
+      audience: MCP_DEVICE_GRANT.audience,
+      issuer: MCP_DEVICE_GRANT.issuer,
+    });
+    if (
+      payload.purpose !== MCP_DEVICE_GRANT.purpose ||
+      !payload.grant ||
+      typeof payload.grant !== 'object'
+    )
+      return null;
+    const grant = payload.grant as Record<string, unknown>;
+    if (
+      ![
+        'assistantMessageId',
+        'apiName',
+        'deviceId',
+        'identifier',
+        'operationId',
+        'toolCallId',
+        'userId',
+        'workspaceId',
+      ].every((key) => typeof grant[key] === 'string' && grant[key]) ||
+      payload.sub !== grant.userId ||
+      typeof grant.deadline !== 'number' ||
+      !Number.isFinite(grant.deadline) ||
+      grant.deadline <= Date.now() ||
+      (grant.toolMessageId !== undefined && typeof grant.toolMessageId !== 'string')
+    )
+      return null;
+    countAcceptedToken(payload, 'device-callback');
+    return grant as unknown as McpDeviceGrant & { deadline: number };
+  } catch (error) {
+    if (error instanceof TokenKeysUnavailableError) throw error;
+    return null;
+  }
+}

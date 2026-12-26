@@ -1,7 +1,8 @@
 // @vitest-environment node
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { buildAnalyticsConfig, renderSpaHtml } from '.';
+import { stylexProxiedDevCssModuleId } from '../../../plugins/vite/stylexDevCss';
+import { buildAnalyticsConfig, fetchViteDevTemplate, renderSpaHtml } from '.';
 
 describe('renderSpaHtml', () => {
   it('injects server config, seo meta and strips the analytics placeholder', async () => {
@@ -26,6 +27,69 @@ describe('renderSpaHtml', () => {
     expect(res.headers.get('Cache-Control')).toBe('no-cache');
   });
 
+  const shellTemplate = [
+    '<html><head>',
+    '<script>window.__SERVER_CONFIG__ = undefined; /* SERVER_CONFIG */</script>',
+    '</head><body><div id="root"></div></body></html>',
+  ].join('\n');
+
+  it('streams the head before the user bootstrap settles', async () => {
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    const res = renderSpaHtml(shellTemplate, { bootstrap: promise, seoMeta: '', serverConfig: {} });
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+
+    const head = decoder.decode((await reader.read()).value);
+    expect(head).toContain('<div id="root"></div>');
+    expect(head).not.toContain('</body>');
+
+    resolve({ userState: { userId: 'u</script><script>alert(1)//' } });
+    let rest = '';
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+      rest += decoder.decode(chunk.value);
+
+    expect(rest).toMatch(/^<script>window\.__SPA_BOOTSTRAP__ = \{.*\};<\/script><\/body><\/html>$/);
+    expect(rest).not.toContain('u</script>');
+    expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+  });
+
+  it('drops the bootstrap when the client disconnects before it settles', async () => {
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const res = renderSpaHtml(shellTemplate, {
+        bootstrap: promise,
+        seoMeta: '',
+        serverConfig: {},
+      });
+      const reader = res.body!.getReader();
+      await reader.read();
+      await reader.cancel();
+
+      resolve({ userState: {} });
+      // Node reports a detached rejection only after the tick's microtasks drain.
+      await new Promise((settle) => setImmediate(settle));
+
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
+  it('closes the page without a bootstrap when there is none', async () => {
+    const res = renderSpaHtml(shellTemplate, {
+      bootstrap: Promise.resolve(undefined),
+      seoMeta: '',
+      serverConfig: {},
+    });
+    const html = await res.text();
+
+    expect(html).not.toContain('__SPA_BOOTSTRAP__');
+    expect(html.endsWith('</body></html>')).toBe(true);
+    expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+  });
+
   it('escapes script-breaking sequences in the server config', async () => {
     const template = 'window.__SERVER_CONFIG__ = undefined; /* SERVER_CONFIG */';
     const res = renderSpaHtml(template, {
@@ -34,6 +98,49 @@ describe('renderSpaHtml', () => {
     });
 
     expect(await res.text()).not.toContain('</script>');
+  });
+
+  it('inserts values that contain replacement patterns verbatim', async () => {
+    const template = [
+      '<head><!--SEO_META-->',
+      '<script>window.__SERVER_CONFIG__ = undefined; /* SERVER_CONFIG */</script></head>',
+    ].join('\n');
+    const res = renderSpaHtml(template, {
+      seoMeta: "<title>Price $& $' $`</title>",
+      serverConfig: { note: "$& $' $`" },
+    });
+    const html = await res.text();
+
+    expect(html).toContain("<title>Price $& $' $`</title>");
+    const config = /window\.__SERVER_CONFIG__ = (\{.*?\});/.exec(html)?.[1];
+    expect(JSON.parse(config!)).toEqual({ note: "$& $' $`" });
+  });
+});
+
+describe('fetchViteDevTemplate', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('loads StyleX dev CSS from the Vite origin', async () => {
+    const html = [
+      '<html><head>',
+      '<script type="module" src="/@id/virtual:stylex:runtime"></script>',
+      '<link rel="stylesheet" href="/virtual:stylex.css" />',
+      '<script type="module" src="/@vite/client"></script>',
+      '</head><body></body></html>',
+    ].join('');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(html, { headers: { 'content-type': 'text/html' } })),
+    );
+
+    const result = await fetchViteDevTemplate('/', 'http://localhost:9876');
+
+    expect(result).not.toContain('virtual:stylex:runtime');
+    expect(result).toContain('http://localhost:9876/virtual:stylex.css');
+    expect(result).toContain(`http://localhost:9876/@id/${stylexProxiedDevCssModuleId}`);
+    expect(result).toContain('http://localhost:9876/@vite/client');
   });
 });
 

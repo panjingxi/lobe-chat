@@ -35,25 +35,35 @@ const mockTryDedupe = vi.hoisted(() => vi.fn());
 const mockWriteWindow = vi.hoisted(() => vi.fn());
 
 vi.mock('@/database/models/brief', () => ({
-  BriefModel: vi.fn().mockImplementation(() => mockBriefModel),
+  BriefModel: vi.fn().mockImplementation(function () {
+    return mockBriefModel;
+  }),
 }));
 
 vi.mock('@/database/models/task', () => ({
-  TaskModel: vi.fn().mockImplementation(() => mockTaskModel),
+  TaskModel: vi.fn().mockImplementation(function () {
+    return mockTaskModel;
+  }),
 }));
 
 vi.mock('@/database/models/agentSignal/reviewContext', () => ({
-  AgentSignalReviewContextModel: vi.fn().mockImplementation(() => ({
-    canAgentRunSelfIteration: mockCanAgentRunSelfIteration,
-  })),
+  AgentSignalReviewContextModel: vi.fn().mockImplementation(function () {
+    return {
+      canAgentRunSelfIteration: mockCanAgentRunSelfIteration,
+    };
+  }),
 }));
 
 vi.mock('@/server/services/agentSignal/featureGate', () => ({
   isAgentSignalEnabledForUser: mockIsAgentSignalEnabledForUser,
+  // Self-review proposals come from nightly review, gated by its own switch.
+  isNightlyReviewEnabledForUser: mockIsAgentSignalEnabledForUser,
 }));
 
 vi.mock('@/server/services/agentSignal/services/receiptService', () => ({
-  createSelfReviewReceipts: vi.fn(() => []),
+  createSelfReviewReceipts: vi.fn(function () {
+    return [];
+  }),
   persistAgentSignalReceipts: mockPersistAgentSignalReceipts,
 }));
 
@@ -65,14 +75,18 @@ vi.mock('@/server/services/agentSignal/store/adapters/redis/sourceEventStore', (
   },
 }));
 
-vi.mock('@/server/services/skillManagement/SkillManagementDocumentService', () => ({
-  SkillManagementDocumentService: vi.fn().mockImplementation(() => mockSkillDocumentService),
+vi.mock('@/server/services/skillManagement/SkillManagementService', () => ({
+  SkillManagementService: vi.fn().mockImplementation(function () {
+    return mockSkillDocumentService;
+  }),
 }));
 
 vi.mock('@/server/services/taskRunner', () => ({
-  TaskRunnerService: vi.fn().mockImplementation(() => ({
-    cascadeOnCompletion: vi.fn().mockResolvedValue({ failed: [], paused: [], started: [] }),
-  })),
+  TaskRunnerService: vi.fn().mockImplementation(function () {
+    return {
+      cascadeOnCompletion: vi.fn().mockResolvedValue({ failed: [], paused: [], started: [] }),
+    };
+  }),
 }));
 
 describe('AgentSignalSelfReviewBriefService', () => {
@@ -108,7 +122,9 @@ describe('AgentSignalSelfReviewBriefService', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    (BriefModel as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => mockBriefModel);
+    (BriefModel as unknown as ReturnType<typeof vi.fn>).mockImplementation(function () {
+      return mockBriefModel;
+    });
     mockTaskModel.getUnlockedTasks.mockResolvedValue([]);
     mockBriefModel.findById.mockResolvedValue(null);
     mockCanAgentRunSelfIteration.mockResolvedValue(true);
@@ -307,6 +323,8 @@ describe('AgentSignalSelfReviewBriefService', () => {
       bodyMarkdown: 'Review preferences',
       description: 'Reusable review preferences.',
       name: 'code-review',
+      note: 'Created from an approved self-review proposal.',
+      origin: { agentId: 'agt_1', kind: 'system' },
       title: 'Code Review',
     });
     expect(mockReadWindow).toHaveBeenCalledWith(

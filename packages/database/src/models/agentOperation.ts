@@ -19,6 +19,9 @@ import { agentOperations } from '../schemas/agentOperations';
 import type { LobeChatDatabase } from '../type';
 import { notShareVisitorTopicRef } from '../utils/shareVisitor';
 import { buildWorkspaceWhere } from '../utils/workspace';
+import { findLiveTopicOperations, findScopedOperation } from './agentOperationQueries';
+import { claimStaleRedrive, releaseStaleRedrive } from './agentOperationRedrive';
+import { listClientWaits, moveOperationStatus } from './agentOperationWaits';
 
 /**
  * Verify rollup states. Aliases the single `VerifyRunStatus` source of truth in
@@ -26,6 +29,30 @@ import { buildWorkspaceWhere } from '../utils/workspace';
  * `verify_runs.status`) so the three never drift.
  */
 export type VerifyStatus = VerifyRunStatus;
+
+/**
+ * Provenance of an abandonment claim, persisted under `metadata.abandonment`.
+ *
+ * Three phases rather than a boolean because the windows that matter are the
+ * ones *between* them: `claimed` means a watchdog retired the row and still
+ * owes the conversation its side effects, so a retry must finish the job;
+ * `handoff_pending` means those side effects landed but the caller still has to
+ * hand the sub-agent's parent over to a resume, so a retry replays only that
+ * step; `finalized` means everything landed and a retry must leave the row
+ * alone.
+ */
+export interface AgentAbandonmentMark {
+  /** ISO timestamp of the claim; absent on the `finalized` rewrite. */
+  at?: string;
+  /**
+   * Linkage for the parent-resume hand-off this abandonment still owes. Kept
+   * durable so a retry can replay the hand-off after the finalising host dies,
+   * instead of stranding the parent in `waiting_for_async_tool`.
+   */
+  handoff?: Record<string, unknown>;
+  phase: 'claimed' | 'finalized' | 'handoff_pending';
+  reason?: string;
+}
 
 export interface RecordOperationStartParams {
   agentId?: string | null;
@@ -38,11 +65,14 @@ export interface RecordOperationStartParams {
    * (`metadata.agentSignal`) at tool-call time.
    */
   metadata?: Record<string, unknown>;
-  model?: string;
+  /** `null` clears a reservation's model; omit to keep it. */
+  model?: string | null;
   modelRuntimeConfig?: Record<string, unknown>;
   operationId: string;
   parentOperationId?: string | null;
   provider?: string;
+  /** Trusted trigger dispatch: atomically consume an existing matching idle reservation. */
+  requireReservation?: boolean;
   startedAt?: Date;
   taskId?: string | null;
   threadId?: string | null;
@@ -63,6 +93,26 @@ export interface AgentInterventionPreparationMarker {
   resolutionRequestId: string;
   state: 'ready';
   stepIndex: number;
+}
+
+/** Why `heteroIngest` refused a batch — see {@link HeteroIngestRejectionMarker}. */
+export type HeteroIngestRejectionReason = 'operation-not-running' | 'stale-operation';
+
+/**
+ * Stamped the first time `heteroIngest` refuses a batch for this operation.
+ *
+ * Both refusal paths (the op row is no longer `running`, or the topic's
+ * `runningOperation` marker no longer names this op) mean the producer's
+ * remaining output is being discarded while its CLI keeps running happily. The
+ * marker is what carries that fact across to `heteroFinish`, which would
+ * otherwise settle the producer's `success` receipt as a clean turn and leave
+ * the user staring at an assistant placeholder that never fills in.
+ */
+export interface HeteroIngestRejectionMarker {
+  at: string;
+  /** Events discarded with the refusal that stamped this marker. */
+  droppedEvents: number;
+  reason: HeteroIngestRejectionReason;
 }
 
 const sameServerDefaultRelayInvocation = (
@@ -126,8 +176,7 @@ export class AgentOperationModel {
 
   /**
    * Insert the initial row when an operation is created. Idempotent via
-   * `onConflictDoNothing` on the primary key so resumed operations don't
-   * blow up on the second createOperation call.
+   * the primary key; only an idle reservation with the same identity may be initialized.
    */
   async recordStart(params: RecordOperationStartParams): Promise<void> {
     const values: NewAgentOperation = {
@@ -151,7 +200,45 @@ export class AgentOperationModel {
       workspaceId: this.workspaceId ?? null,
     };
 
-    await this.db.insert(agentOperations).values(values).onConflictDoNothing();
+    const reservationIdentity = and(
+      eq(agentOperations.id, params.operationId),
+      eq(agentOperations.status, 'idle'),
+      eq(agentOperations.userId, this.userId),
+      sql`${agentOperations.workspaceId} IS NOT DISTINCT FROM ${this.workspaceId ?? null}`,
+      sql`${agentOperations.topicId} IS NOT DISTINCT FROM ${params.topicId ?? null}`,
+      sql`${agentOperations.agentId} IS NOT DISTINCT FROM ${params.agentId ?? null}`,
+    );
+    if (params.requireReservation) {
+      const [started] = await this.db
+        .update(agentOperations)
+        .set({
+          ...values,
+          ...(params.metadata && {
+            metadata: sql`coalesce(${agentOperations.metadata}, '{}'::jsonb) || ${JSON.stringify(params.metadata)}::jsonb`,
+          }),
+        })
+        .where(reservationIdentity)
+        .returning({ id: agentOperations.id });
+      if (!started) throw new Error('Operation reservation is no longer available');
+      return;
+    }
+
+    // A trigger may reserve an idle operation before dispatch. Only the same execution
+    // identity may initialize it; duplicate starts never overwrite a running or terminal row.
+    await this.db
+      .insert(agentOperations)
+      .values(values)
+      .onConflictDoUpdate({
+        target: agentOperations.id,
+        set: values,
+        setWhere: and(
+          eq(agentOperations.status, 'idle'),
+          eq(agentOperations.userId, this.userId),
+          sql`${agentOperations.workspaceId} IS NOT DISTINCT FROM ${this.workspaceId ?? null}`,
+          sql`${agentOperations.topicId} IS NOT DISTINCT FROM ${params.topicId ?? null}`,
+          sql`${agentOperations.agentId} IS NOT DISTINCT FROM ${params.agentId ?? null}`,
+        ),
+      });
   }
 
   /**
@@ -183,11 +270,12 @@ export class AgentOperationModel {
    * Update the row when the operation reaches a terminal state. Scoped by
    * `userId` so a leaked operationId can't be used to flip another user's
    * row. No-op when the start row was never written.
+   *
+   * Returns the written row's provenance and the status it held before this write, so a caller
+   * can act once per transition: a replay of the same terminal status is accepted again and
+   * reads back that status. `undefined` when nothing was written.
    */
-  async recordCompletion(
-    operationId: string,
-    params: RecordOperationCompletionParams,
-  ): Promise<boolean> {
+  async recordCompletion(operationId: string, params: RecordOperationCompletionParams) {
     const updates: Partial<NewAgentOperation> = {
       completionReason: params.completionReason,
       status: params.status,
@@ -214,26 +302,42 @@ export class AgentOperationModel {
     if (params.interruption !== undefined) updates.interruption = params.interruption;
     if (params.traceS3Key !== undefined) updates.traceS3Key = params.traceS3Key;
 
-    const [row] = await this.db
-      .update(agentOperations)
-      .set(updates)
-      .where(
-        and(
-          eq(agentOperations.id, operationId),
-          or(
-            inArray(agentOperations.status, [
-              'running',
-              'waiting_for_human',
-              'waiting_for_async_tool',
-            ]),
-            eq(agentOperations.status, params.status),
-          ),
-          this.ownership(),
-        ),
-      )
-      .returning({ id: agentOperations.id });
+    return this.db.transaction(async (tx) => {
+      // Lock the row before reading its status: two overlapping terminal writes would otherwise
+      // both read the status from before either committed, and both look like the first one.
+      const [previous] = await tx
+        .select({ status: agentOperations.status })
+        .from(agentOperations)
+        .where(and(eq(agentOperations.id, operationId), this.ownership()))
+        .for('update');
+      if (!previous) return undefined;
 
-    return Boolean(row);
+      const [row] = await tx
+        .update(agentOperations)
+        .set(updates)
+        .where(
+          and(
+            eq(agentOperations.id, operationId),
+            or(
+              inArray(agentOperations.status, [
+                'running',
+                'waiting_for_human',
+                'waiting_for_async_tool',
+                'waiting_for_client',
+              ]),
+              eq(agentOperations.status, params.status),
+            ),
+            this.ownership(),
+          ),
+        )
+        .returning({
+          id: agentOperations.id,
+          parentOperationId: agentOperations.parentOperationId,
+          trigger: agentOperations.trigger,
+        });
+
+      return row && { ...row, previousStatus: previous.status };
+    });
   }
 
   /**
@@ -326,10 +430,143 @@ export class AgentOperationModel {
       : null;
   }
 
+  /** A rejected publish must never be resurrected by stale recovery. */
+  async recordDispatchFailure(operationId: string, message: string): Promise<boolean> {
+    const [row] = await this.db
+      .update(agentOperations)
+      .set({
+        completedAt: new Date(),
+        completionReason: 'error',
+        error: { message, type: 'QueueDispatchError' },
+        status: 'error',
+      })
+      .where(
+        and(
+          eq(agentOperations.id, operationId),
+          eq(agentOperations.status, 'running'),
+          this.ownership(),
+        ),
+      )
+      .returning({ id: agentOperations.id });
+
+    return Boolean(row);
+  }
+
   /** Idempotently settle a running operation without rewriting an existing terminal outcome. */
   async settleRunning(
     operationId: string,
     status: 'done' | 'error' | 'interrupted',
+  ): Promise<boolean> {
+    return this.settleFrom(operationId, status, ['running']);
+  }
+
+  /**
+   * Like {@link settleRunning}, but also retires a row parked in
+   * `waiting_for_human` / `waiting_for_async_tool`. For callers that already
+   * know the run is dead: a parked row whose runtime was abandoned has nothing
+   * left that could ever resume it.
+   */
+  async settleLive(
+    operationId: string,
+    status: 'done' | 'error' | 'interrupted',
+  ): Promise<boolean> {
+    return this.settleFrom(operationId, status, [
+      'running',
+      'waiting_for_human',
+      'waiting_for_async_tool',
+      'waiting_for_client',
+    ]);
+  }
+
+  /**
+   * Claim a live row for an abandonment, atomically recording that the claim
+   * exists.
+   *
+   * `settleLive` alone cannot say *who* retired the row, so a finalisation that
+   * dies after the claim but before its side effects leaves a row that looks
+   * exactly like a run which failed on its own — and the second invocation then
+   * reads it as "already settled" and gives up. Stamping `metadata.abandonment`
+   * in the same UPDATE keeps the claim and its provenance inseparable: a retry
+   * can tell a half-finished abandonment (`phase: 'claimed'`) from a foreign or
+   * completed terminal row, and pick the finalisation back up.
+   */
+  async claimForAbandonment(operationId: string, reason: string): Promise<boolean> {
+    const mark: AgentAbandonmentMark = {
+      at: new Date().toISOString(),
+      phase: 'claimed',
+      reason,
+    };
+    const [row] = await this.db
+      .update(agentOperations)
+      .set({
+        completedAt: new Date(),
+        completionReason: 'error',
+        metadata: sql`coalesce(${agentOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ abandonment: mark })}::jsonb`,
+        status: 'error',
+      })
+      .where(
+        and(
+          eq(agentOperations.id, operationId),
+          inArray(agentOperations.status, [
+            'running',
+            'waiting_for_human',
+            'waiting_for_async_tool',
+            'waiting_for_client',
+          ]),
+          this.ownership(),
+        ),
+      )
+      .returning({ id: agentOperations.id });
+    return Boolean(row);
+  }
+
+  /**
+   * Retire the `claimed` mark once every abandonment side effect has landed, so
+   * a later invocation cannot re-run hooks (or re-resume a parent) for a run
+   * that was already finalised.
+   */
+  async markAbandonmentFinalized(operationId: string): Promise<void> {
+    const mark: AgentAbandonmentMark = { phase: 'finalized' };
+    await this.db
+      .update(agentOperations)
+      .set({
+        metadata: sql`coalesce(${agentOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ abandonment: mark })}::jsonb`,
+      })
+      .where(and(eq(agentOperations.id, operationId), this.ownership()));
+  }
+
+  /**
+   * Keep the claim resumable while the parent-resume hand-off is still owed.
+   *
+   * The conversation side effects have landed by this point, but a sub-agent's
+   * parent is only resumed by the *caller*, after `finalizeAbandoned` returns.
+   * Retiring the mark here would make a crash in that window permanent: the
+   * child reads as finalised, so no later invocation returns the linkage the
+   * parent needs, and the parent stays parked in `waiting_for_async_tool`.
+   * Persisting the linkage in the same UPDATE makes the hand-off itself
+   * durable, so a retry replays exactly that step — and nothing else.
+   */
+  async markAbandonmentHandoffPending(
+    operationId: string,
+    handoff: Record<string, unknown>,
+  ): Promise<void> {
+    const mark: AgentAbandonmentMark = {
+      at: new Date().toISOString(),
+      handoff,
+      phase: 'handoff_pending',
+    };
+    await this.db
+      .update(agentOperations)
+      .set({
+        metadata: sql`coalesce(${agentOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ abandonment: mark })}::jsonb`,
+      })
+      .where(and(eq(agentOperations.id, operationId), this.ownership()));
+  }
+
+  private async settleFrom(
+    operationId: string,
+    status: 'done' | 'error' | 'interrupted',
+    fromStatuses: AgentOperationStatus[],
   ): Promise<boolean> {
     const [row] = await this.db
       .update(agentOperations)
@@ -341,10 +578,70 @@ export class AgentOperationModel {
       .where(
         and(
           eq(agentOperations.id, operationId),
-          eq(agentOperations.status, 'running'),
+          inArray(agentOperations.status, fromStatuses),
           this.ownership(),
         ),
       )
+      .returning({ id: agentOperations.id });
+    return Boolean(row);
+  }
+
+  /**
+   * Record that ingest discarded a batch for this operation, first refusal wins.
+   *
+   * Deliberately NOT gated on `status = 'running'`: a terminal row is itself one
+   * of the refusal reasons. The `?` guard keeps the first (and most informative)
+   * refusal instead of letting the run's remaining batches overwrite it.
+   */
+  async recordHeteroIngestRejection(
+    operationId: string,
+    marker: HeteroIngestRejectionMarker,
+  ): Promise<boolean> {
+    const [row] = await this.db
+      .update(agentOperations)
+      .set({
+        metadata: sql`coalesce(${agentOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ heteroIngestRejection: marker })}::jsonb`,
+      })
+      .where(
+        and(
+          eq(agentOperations.id, operationId),
+          this.ownership(),
+          sql`NOT (coalesce(${agentOperations.metadata}, '{}'::jsonb) ? 'heteroIngestRejection')`,
+        ),
+      )
+      .returning({ id: agentOperations.id });
+    return Boolean(row);
+  }
+
+  /**
+   * Shallow-merge top-level keys into the run's durable `metadata`, leaving
+   * every other key intact. Not gated on status: diagnostic records may land on
+   * a run that has already settled.
+   */
+  async mergeMetadata(operationId: string, patch: Record<string, unknown>): Promise<boolean> {
+    const [row] = await this.db
+      .update(agentOperations)
+      .set({
+        metadata: sql`coalesce(${agentOperations.metadata}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
+      })
+      .where(and(eq(agentOperations.id, operationId), this.ownership()))
+      .returning({ id: agentOperations.id });
+    return Boolean(row);
+  }
+
+  /**
+   * Append one item to a top-level array in the run's `metadata`. A single
+   * statement, so tool calls of one step that each add an entry cannot drop
+   * each other's the way a read followed by `mergeMetadata` would.
+   */
+  async appendMetadataItem(operationId: string, key: string, item: unknown): Promise<boolean> {
+    const current = sql`coalesce(${agentOperations.metadata}, '{}'::jsonb)`;
+    const [row] = await this.db
+      .update(agentOperations)
+      .set({
+        metadata: sql`${current} || jsonb_build_object(${key}::text, (case when jsonb_typeof(${current} -> ${key}::text) = 'array' then ${current} -> ${key}::text else '[]'::jsonb end) || jsonb_build_array(${JSON.stringify(item)}::jsonb))`,
+      })
+      .where(and(eq(agentOperations.id, operationId), this.ownership()))
       .returning({ id: agentOperations.id });
     return Boolean(row);
   }
@@ -358,6 +655,57 @@ export class AgentOperationModel {
         and(
           eq(agentOperations.id, operationId),
           eq(agentOperations.status, 'running'),
+          this.ownership(),
+        ),
+      )
+      .returning({ id: agentOperations.id });
+
+    return Boolean(row);
+  }
+
+  /**
+   * Whether this operation is still running AND owns the given topic.
+   *
+   * The row — not `topic.metadata.runningOperation` — is the authority on
+   * liveness: the marker is a best-effort rendering pointer that any client can
+   * clear (a transport-level completion settles it while the producer keeps
+   * going), whereas the row only leaves `running` through a terminal path.
+   * Pairing it with `topicId` is what makes the answer safe to act on: it proves
+   * the caller is about to write to the topic this operation actually belongs
+   * to, not one it was handed.
+   */
+  async isRunningOnTopic(operationId: string, topicId: string): Promise<boolean> {
+    const [row] = await this.db
+      .select({ id: agentOperations.id })
+      .from(agentOperations)
+      .where(
+        and(
+          eq(agentOperations.id, operationId),
+          eq(agentOperations.status, 'running'),
+          eq(agentOperations.topicId, topicId),
+          this.ownership(),
+        ),
+      )
+      .limit(1);
+
+    return Boolean(row);
+  }
+
+  /**
+   * Fail a run whose dispatch was never confirmed: nothing has touched the row
+   * since `dispatchedAt`. The first `heteroIngest` refreshes `updatedAt`, so a run
+   * that did start wins the race and this returns false. Settles to `error` so the
+   * caller's completion lifecycle persists onto the same status.
+   */
+  async settleUnconfirmedRunning(operationId: string, dispatchedAt: Date): Promise<boolean> {
+    const [row] = await this.db
+      .update(agentOperations)
+      .set({ completedAt: new Date(), completionReason: 'error', status: 'error' })
+      .where(
+        and(
+          eq(agentOperations.id, operationId),
+          eq(agentOperations.status, 'running'),
+          sql`${agentOperations.updatedAt} <= ${dispatchedAt}`,
           this.ownership(),
         ),
       )
@@ -402,6 +750,26 @@ export class AgentOperationModel {
       .returning({ id: agentOperations.id });
 
     return Boolean(row);
+  }
+
+  /** Claim the next redrive of a stale step; `null` when not eligible. See `claimStaleRedrive`. */
+  async claimStaleRedrive(
+    operationId: string,
+    staleBefore: Date,
+    maxAttempts: number,
+    stepIndex?: number,
+  ): Promise<number | null> {
+    return claimStaleRedrive(this.db, this.ownership(), {
+      maxAttempts,
+      operationId,
+      staleBefore,
+      stepIndex,
+    });
+  }
+
+  /** Give back an attempt whose redrive never went out. See `releaseStaleRedrive`. */
+  async releaseStaleRedrive(operationId: string, attempt: number): Promise<boolean> {
+    return releaseStaleRedrive(this.db, this.ownership(), { attempt, operationId });
   }
 
   /**
@@ -452,17 +820,16 @@ export class AgentOperationModel {
    * Raw ownership-scoped lookup. Agent-share visitor runs execute under the
    * CREATOR's identity, so this DOES return their operations — required by the
    * agent runtime (execution, intervention, completion, verify, abandon), which
-   * has to resolve the operation it is currently driving no matter who started
-   * it. Creator-facing read entry points must use
+   * resolves its current operation regardless of who started it. Creator-facing reads use
    * {@link AgentOperationModel.findOwnOperationById} instead.
    */
   async findById(operationId: string) {
-    const [row] = await this.db
-      .select()
-      .from(agentOperations)
-      .where(and(eq(agentOperations.id, operationId), this.ownership()))
-      .limit(1);
-    return row ?? null;
+    return findScopedOperation(this.db, this.ownership(), operationId);
+  }
+
+  /** All resumable operations in a proven topic, independent of its UI marker. */
+  async findLiveByTopic(topicId: string) {
+    return findLiveTopicOperations(this.db, this.ownership(), topicId);
   }
 
   /** Batch lookup for callers that would otherwise issue one query per id. */
@@ -497,6 +864,22 @@ export class AgentOperationModel {
     return row ?? null;
   }
 
+  /** Match a server-minted turn identity when a diagnostic dispatch receipt was lost. */
+  async findByTopicSourceMessage(topicId: string, sourceMessageId: string) {
+    const [operation] = await this.db
+      .select()
+      .from(agentOperations)
+      .where(
+        and(
+          this.ownership(),
+          eq(agentOperations.topicId, topicId),
+          sql`${agentOperations.appContext}->>'sourceMessageId' = ${sourceMessageId}`,
+        ),
+      )
+      .limit(1);
+    return operation;
+  }
+
   /**
    * Operations recorded for one topic, newest first — the lookup that turns a
    * topic id (what a user actually has on hand) into the operation ids their
@@ -512,6 +895,7 @@ export class AgentOperationModel {
     return this.db
       .select({
         agentId: agentOperations.agentId,
+        appContext: agentOperations.appContext,
         createdAt: agentOperations.createdAt,
         id: agentOperations.id,
         model: agentOperations.model,
@@ -644,18 +1028,68 @@ export class AgentOperationModel {
    * double-resuming the parent.
    */
   async tryResumeFromAsyncTool(operationId: string): Promise<boolean> {
-    const rows = await this.db
-      .update(agentOperations)
-      .set({ status: 'running' })
-      .where(
-        and(
-          eq(agentOperations.id, operationId),
-          eq(agentOperations.userId, this.userId),
-          eq(agentOperations.status, 'waiting_for_async_tool'),
-        ),
-      )
-      .returning({ id: agentOperations.id });
-    return rows.length === 1;
+    const owner = eq(agentOperations.userId, this.userId);
+    return moveOperationStatus(this.db, owner, operationId, 'waiting_for_async_tool', 'running');
+  }
+
+  /**
+   * Atomically flip an op parked in `waiting_for_client` back to `running`.
+   * True only for the single winner, so a manual "continue" racing an
+   * automatic one resumes the run once.
+   */
+  async tryResumeFromClientWait(operationId: string): Promise<boolean> {
+    return moveOperationStatus(
+      this.db,
+      this.ownership(),
+      operationId,
+      'waiting_for_client',
+      'running',
+    );
+  }
+
+  /**
+   * Undo a won `tryResumeFromClientWait` whose resume step never got enqueued,
+   * so the run stays parked (resumable, expirable, stoppable) instead of
+   * sitting in `running` with nothing scheduled.
+   */
+  async revertClientWaitResume(operationId: string): Promise<boolean> {
+    return moveOperationStatus(
+      this.db,
+      this.ownership(),
+      operationId,
+      'running',
+      'waiting_for_client',
+    );
+  }
+
+  /**
+   * Retire an op still parked in `waiting_for_client` (its wait ran out or it
+   * was stopped while waiting). Only matches the parked row, so a run a client
+   * already resumed is never settled under it.
+   */
+  async settleClientWait(
+    operationId: string,
+    status: 'error' | 'interrupted' = 'error',
+  ): Promise<boolean> {
+    return this.settleFrom(operationId, status, ['waiting_for_client']);
+  }
+
+  /**
+   * Retire a stopped op still parked in `waiting_for_async_tool`. Only matches
+   * the parked row, so a run its tool result already resumed is left alone.
+   */
+  async settleAsyncToolWait(operationId: string): Promise<boolean> {
+    return this.settleFrom(operationId, 'interrupted', ['waiting_for_async_tool']);
+  }
+
+  /**
+   * Operations of this user parked in `waiting_for_client`, newest first.
+   * `providers` narrows to the ones the asking client can run before the
+   * limit applies, so waits for another device's providers cannot crowd out
+   * the ones it could take.
+   */
+  async listWaitingForClient(options: { limit?: number; providers?: string[] } = {}) {
+    return listClientWaits(this.db, this.ownership(), options);
   }
 
   // ============================================

@@ -88,55 +88,15 @@ describe('APP_URL fallback', () => {
     vi.resetModules();
     // Clean up all related env vars
     delete process.env.APP_URL;
-    delete process.env.VERCEL;
-    delete process.env.VERCEL_ENV;
-    delete process.env.VERCEL_URL;
-    delete process.env.VERCEL_BRANCH_URL;
-    delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    delete process.env.PORT;
   });
 
   it('should use APP_URL when explicitly set', async () => {
     process.env.APP_URL = 'https://custom-app.com';
-    process.env.VERCEL = '1';
 
     const { getAppConfig } = await import('../app');
     const config = getAppConfig();
     expect(config.APP_URL).toBe('https://custom-app.com');
-  });
-
-  describe('Vercel environment', () => {
-    it('should use VERCEL_PROJECT_PRODUCTION_URL in production', async () => {
-      process.env.VERCEL = '1';
-      process.env.VERCEL_ENV = 'production';
-      process.env.VERCEL_PROJECT_PRODUCTION_URL = 'lobechat.vercel.app';
-      process.env.VERCEL_BRANCH_URL = 'lobechat-git-main-org.vercel.app';
-      process.env.VERCEL_URL = 'lobechat-abc123.vercel.app';
-
-      const { getAppConfig } = await import('../app');
-      const config = getAppConfig();
-      expect(config.APP_URL).toBe('https://lobechat.vercel.app');
-    });
-
-    it('should use VERCEL_URL in preview environment', async () => {
-      process.env.VERCEL = '1';
-      process.env.VERCEL_ENV = 'preview';
-      process.env.VERCEL_BRANCH_URL = 'lobechat-git-feature-org.vercel.app';
-      process.env.VERCEL_URL = 'lobechat-abc123.vercel.app';
-
-      const { getAppConfig } = await import('../app');
-      const config = getAppConfig();
-      expect(config.APP_URL).toBe('https://lobechat-abc123.vercel.app');
-    });
-
-    it('should fallback to VERCEL_BRANCH_URL when VERCEL_URL is not set', async () => {
-      process.env.VERCEL = '1';
-      process.env.VERCEL_ENV = 'preview';
-      process.env.VERCEL_BRANCH_URL = 'lobechat-git-feature-org.vercel.app';
-
-      const { getAppConfig } = await import('../app');
-      const config = getAppConfig();
-      expect(config.APP_URL).toBe('https://lobechat-git-feature-org.vercel.app');
-    });
   });
 
   describe('local environment', () => {
@@ -155,5 +115,35 @@ describe('APP_URL fallback', () => {
       const config = getAppConfig();
       expect(config.APP_URL).toBe('http://localhost:3210');
     });
+  });
+});
+
+describe('video generation completion settings', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    delete process.env.VIDEO_GENERATION_PREFER_WEBHOOK;
+    delete process.env.WEBHOOK_PROXY_URL;
+  });
+
+  it('should default to polling', async () => {
+    const { getAppConfig } = await import('../app');
+
+    expect(getAppConfig().VIDEO_GENERATION_PREFER_WEBHOOK).toBe(false);
+  });
+
+  it('should enable the webhook preference with an explicit flag', async () => {
+    process.env.VIDEO_GENERATION_PREFER_WEBHOOK = '1';
+
+    const { getAppConfig } = await import('../app');
+
+    expect(getAppConfig().VIDEO_GENERATION_PREFER_WEBHOOK).toBe(true);
+  });
+
+  it('should expose the typed webhook proxy URL', async () => {
+    process.env.WEBHOOK_PROXY_URL = 'https://video-webhook.example.com';
+
+    const { getAppConfig } = await import('../app');
+
+    expect(getAppConfig().WEBHOOK_PROXY_URL).toBe('https://video-webhook.example.com');
   });
 });

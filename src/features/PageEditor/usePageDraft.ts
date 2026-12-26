@@ -1,6 +1,6 @@
 'use client';
 
-import { confirmModal } from '@lobehub/ui/base-ui';
+import { confirmModal } from '@lobehub/ui';
 import debug from 'debug';
 import { debounce } from 'es-toolkit/compat';
 import { useEffect, useMemo, useRef } from 'react';
@@ -97,6 +97,17 @@ export const usePageDraft = (): void => {
     documentId ? editorSelectors.isDirty(documentId)(s) : false,
   );
 
+  // The store reads the editor when it saves, not on every keystroke. While the
+  // lock is degraded the draft below is written from the store, so have it read
+  // the editor soon after each keystroke instead.
+  const degraded = lockHealth === 'unstable' || lockHealth === 'lost';
+  useEffect(() => {
+    if (!documentId || !degraded) return;
+    const { setEagerEditorSync } = useDocumentStore.getState();
+    setEagerEditorSync(documentId, true);
+    return () => setEagerEditorSync(documentId, false);
+  }, [degraded, documentId]);
+
   // Stable debounced writer; the latest payload always wins.
   const writer = useMemo(
     () => debounce(writeDraft, DRAFT_WRITE_DEBOUNCE_MS, { leading: false, trailing: true }),
@@ -153,7 +164,7 @@ export const usePageDraft = (): void => {
       onOk: () => {
         try {
           if (draft.editorData && typeof draft.editorData === 'object') {
-            editor.setDocument('json', JSON.stringify(draft.editorData));
+            editor.setDocument('json', JSON.stringify(draft.editorData), { keepId: true });
           }
         } catch (error) {
           log('failed to restore draft for %s: %O', documentId, error);

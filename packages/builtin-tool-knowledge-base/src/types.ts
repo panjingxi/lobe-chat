@@ -1,6 +1,6 @@
 import type { ChatSemanticSearchChunk, FileSearchResult } from '@lobechat/types';
 
-export const KnowledgeBaseIdentifier = 'lobe-knowledge-base';
+export const KnowledgeBaseIdentifier = 'builtin-knowledge-base';
 
 export const KnowledgeBaseApiName = {
   addFiles: 'addFiles',
@@ -13,6 +13,7 @@ export const KnowledgeBaseApiName = {
   readKnowledge: 'readKnowledge',
   removeFiles: 'removeFiles',
   searchKnowledgeBase: 'searchKnowledgeBase',
+  updateDocument: 'updateDocument',
   viewKnowledgeBase: 'viewKnowledgeBase',
 };
 
@@ -33,6 +34,8 @@ export interface KnowledgeBaseDocumentResult {
   documentId: string;
   fileId?: string;
   knowledgeBaseId: string;
+  /** Location in the knowledge base. Absent at the root. */
+  path?: string;
   relevance: number;
   snippet: string;
   title: string;
@@ -44,20 +47,43 @@ export interface SearchKnowledgeBaseState {
   documents: KnowledgeBaseDocumentResult[];
   errors?: { bm25?: string; vector?: string };
   fileResults: FileSearchResult[];
+  /**
+   * How many hits the card lists (`listSearchHits`), pinned by the read-path projector
+   * before it drops the three lists. The collapsed chip shows only this number; the
+   * card hydrates the real hits when the row is expanded.
+   */
+  resultCount?: number;
+  /**
+   * `'none'` when no knowledge base was in scope, so nothing was searched at
+   * all — distinct from a search that ran and matched nothing.
+   */
+  scope?: 'none';
   totalResults: number;
 }
 
 export interface ReadKnowledgeArgs {
   fileIds: string[];
+  /** Maximum number of lines to return per file (default 400, max 2000). Some providers send numbers as strings. */
+  limit?: number | string;
+  /** 1-based line number to start reading from (default 1). Some providers send numbers as strings. */
+  offset?: number | string;
 }
 
 export interface FileContentDetail {
+  /** 1-based inclusive end line of the returned window; `0` when empty. */
+  endLine?: number;
   error?: string;
   fileId: string;
   filename: string;
+  /** Location in its library. Absent at the root. */
+  path?: string;
   preview?: string;
+  /** 1-based inclusive start line of the returned window. */
+  startLine?: number;
   totalCharCount?: number;
   totalLineCount?: number;
+  /** True when more lines follow `endLine` and another call with a higher `offset` is needed. */
+  truncated?: boolean;
 }
 
 export interface ReadKnowledgeState {
@@ -85,12 +111,18 @@ export interface ViewKnowledgeBaseArgs {
   id: string;
   limit?: number;
   offset?: number;
+  /** Only the direct children of this folder. Omit to list items at every level. */
+  parentId?: string;
+  /** Only items whose name contains this text. Not offered by the knowledge-base tool itself. */
+  titleContains?: string;
 }
 
 export interface KnowledgeBaseFileInfo {
   fileType: string;
   id: string;
   name: string;
+  /** Location in the knowledge base. Absent at the root. */
+  path?: string;
   size: number;
   sourceType: string;
   updatedAt: Date;
@@ -127,6 +159,28 @@ export interface CreateDocumentArgs {
 
 export interface CreateDocumentState {
   id: string;
+}
+
+/**
+ * Edit an existing knowledge base document in place, keeping its ID. At least
+ * one of `title`, `content` or `parentId` must be set; an omitted field is left
+ * unchanged.
+ */
+export interface UpdateDocumentArgs {
+  /** Full replacement body (Markdown). Omit to keep the current body. */
+  content?: string;
+  documentId: string;
+  /** Folder in the same knowledge base to move the document under. */
+  parentId?: string;
+  title?: string;
+}
+
+export interface UpdateDocumentState {
+  id: string;
+  knowledgeBaseId?: string;
+  /** The folder it was moved into, by name. */
+  parentTitle?: string;
+  title?: string;
 }
 
 export interface AddFilesArgs {

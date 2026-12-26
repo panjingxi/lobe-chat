@@ -5,6 +5,7 @@ import type { BrowserWindowOpts } from './core/browser/Browser';
 export const BrowsersIdentifiers = {
   app: 'app',
   devtools: 'devtools',
+  processExplorer: 'processExplorer',
 };
 
 export const appBrowsers = {
@@ -31,6 +32,16 @@ export const appBrowsers = {
     path: '/desktop/devtools',
     titleBarStyle: 'hiddenInset',
     width: 1000,
+  },
+  processExplorer: {
+    autoHideMenuBar: true,
+    height: 560,
+    identifier: 'processExplorer',
+    minHeight: 320,
+    minWidth: 560,
+    path: '/popup/processes',
+    titleBarStyle: 'hidden',
+    width: 840,
   },
 } satisfies Record<string, BrowserWindowOpts>;
 
@@ -65,6 +76,19 @@ export const windowTemplates = {
     parentIdentifier: 'app',
     titleBarStyle: 'hidden',
     width: 900,
+  },
+  // Device streaming viewer: one window per session, loads its own `/stream` entry. Not a
+  // child of the main window, so it can be arranged and minimized on its own.
+  streamViewer: {
+    allowMultipleInstances: true,
+    autoHideMenuBar: true,
+    baseIdentifier: 'streamViewer',
+    basePath: '/stream',
+    height: 880,
+    keepAlive: false,
+    minWidth: 360,
+    titleBarStyle: 'hidden',
+    width: 480,
   },
   // Dedicated single-topic popup window. Loads the popup.html SPA entry
   // (no sidebar / portal), one window per (scope, id) pair.

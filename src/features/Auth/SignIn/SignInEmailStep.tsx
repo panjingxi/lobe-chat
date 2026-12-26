@@ -1,16 +1,26 @@
 import { BRANDING_NAME } from '@lobechat/business-const';
-import { Flexbox, Icon, Input } from '@lobehub/ui';
-import { Alert, Button, Text } from '@lobehub/ui/base-ui';
-import { type FormInstance, type InputRef } from 'antd';
-import { Badge, Divider, Form } from 'antd';
-import { createStaticStyles } from 'antd-style';
-import { Mail } from 'lucide-react';
-import { type CSSProperties, useEffect, useRef } from 'react';
+import {
+  Alert,
+  Badge,
+  Button,
+  createStaticStyles,
+  Divider,
+  Flexbox,
+  Icon,
+  Input,
+  Text,
+} from '@lobehub/ui';
+import { Form, type FormInstance } from '@lobehub/ui/form';
+import { KeyRound, Mail } from 'lucide-react';
+import { type CSSProperties, type ReactElement, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import AuthIcons from '@/components/AuthIcons';
+import InlineErrorText from '@/components/InlineErrorText';
 import AuthCard from '@/features/AuthCard';
-import AuthAgreement, { useAuthAgreement } from '@/features/AuthShell/AuthAgreement';
+import AuthAgreement from '@/features/AuthShell/AuthAgreement';
+
+import { PASSKEY_PROVIDER, type PasskeyKind } from './usePasskeySignIn';
 
 const styles = createStaticStyles(({ css, cssVar }) => ({
   inlineLink: css`
@@ -33,68 +43,106 @@ const PROVIDER_ICON_STYLE: CSSProperties = {
 };
 
 // Turn a provider id into a display name, e.g. "google" -> "Google".
-const getProviderName = (provider: string) =>
+export const getProviderName = (provider: string) =>
   provider.toLowerCase().replaceAll(/(^|[_-])([a-z])/g, (_, __, c) => c.toUpperCase());
 
+/** "Continue with Google", localized when the provider has a translated label. */
+export const getProviderLabel = (
+  provider: string,
+  t: (key: string, options: { defaultValue: string }) => string,
+) => {
+  const normalized = getProviderName(provider);
+  const normalizedKey = normalized.replaceAll(/[^\da-z]/gi, '');
+  const key = `betterAuth.signin.continueWith${normalizedKey}`;
+  return t(key, { defaultValue: `Continue with ${normalized}` });
+};
+
 export interface SignInEmailStepProps {
+  agreementChecked: boolean;
+  continueWithAgreement: (continueAction: () => void) => void;
   disableEmailPassword?: boolean;
   form: FormInstance<{ email: string }>;
   isSocialOnly: boolean;
   lastAuthProvider?: string | null;
   loading: boolean;
   oAuthSSOProviders: string[];
-  onCheckUser: (values: { email: string }) => Promise<void>;
   onGoToSignup: () => void;
+  onPasskeySignIn: (kind: PasskeyKind) => void;
   onResetEmail: () => void;
   onSetPassword: () => void;
   onSocialSignIn: (provider: string) => void;
+  /** Why the last passkey attempt ended without signing in, shown under the passkey button */
+  passkeyError?: string;
+  passkeyLoading: PasskeyKind | null;
+  /** Why sending the "set a password" email failed, shown under the social-only hint */
+  sendError?: string;
   serverConfigInit: boolean;
   sessionExpired?: boolean;
+  setAgreementChecked: (checked: boolean) => void;
+  showLegacyPasskey: boolean;
+  showPasskey: boolean;
+  /** Provider whose sign-in just failed; explained under the provider buttons */
+  socialErrorProvider?: string | null;
   socialLoading: string | null;
 }
 
 export const SignInEmailStep = ({
+  agreementChecked,
+  continueWithAgreement,
   disableEmailPassword,
   form,
   isSocialOnly,
   lastAuthProvider,
   loading,
   oAuthSSOProviders,
+  passkeyError,
+  passkeyLoading,
+  sendError,
   serverConfigInit,
   sessionExpired,
+  setAgreementChecked,
+  showLegacyPasskey,
+  showPasskey,
+  socialErrorProvider,
   socialLoading,
-  onCheckUser,
   onGoToSignup,
+  onPasskeySignIn,
   onResetEmail,
   onSetPassword,
   onSocialSignIn,
 }: SignInEmailStepProps) => {
   const { t } = useTranslation('auth');
-  const { agreementChecked, continueWithAgreement, setAgreementChecked } = useAuthAgreement();
-  const emailInputRef = useRef<InputRef>(null);
+  const emailInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     emailInputRef.current?.focus();
   }, []);
 
   const divider = (
-    <Divider>
+    <Divider style={{ marginBlock: 16 }}>
       <Text fontSize={12} type={'secondary'}>
         {t('betterAuth.signin.orContinueWith')}
       </Text>
     </Divider>
   );
 
-  const getProviderLabel = (provider: string) => {
-    const normalized = getProviderName(provider);
-    const normalizedKey = normalized.replaceAll(/[^\da-z]/gi, '');
-    const key = `betterAuth.signin.continueWith${normalizedKey}`;
-    return t(key, { defaultValue: `Continue with ${normalized}` });
-  };
-
   // Config is injected synchronously via window.__SERVER_CONFIG__, so the email
   // form is the primary path unless the account is social-only.
   const showEmailForm = !disableEmailPassword && !isSocialOnly;
+
+  const withLastUsed = (id: string, button: ReactElement, visible: boolean) =>
+    visible && id === lastAuthProvider ? (
+      <Badge
+        color="var(--lobe-color-info)"
+        count={t('betterAuth.signin.lastUsed')}
+        key={id}
+        style={{ display: 'block', width: '100%' }}
+      >
+        {button}
+      </Badge>
+    ) : (
+      button
+    );
 
   return (
     <AuthCard title={t('signin.subtitle', { appName: BRANDING_NAME })}>
@@ -107,44 +155,69 @@ export const SignInEmailStep = ({
           variant="filled"
         />
       )}
-      {serverConfigInit && oAuthSSOProviders.length > 0 && (
+      {serverConfigInit && (oAuthSSOProviders.length > 0 || showPasskey) && (
         <Flexbox gap={12}>
-          {oAuthSSOProviders.map((provider) => {
-            const button = (
+          {oAuthSSOProviders.map((provider) =>
+            withLastUsed(
+              provider,
               <Button
                 block
-                icon={<Icon icon={AuthIcons(provider, 18)} />}
+                htmlType="button"
+                icon={<Icon icon={AuthIcons(provider, '1em')} />}
                 key={provider}
                 loading={socialLoading === provider}
                 size="large"
                 styles={{ icon: PROVIDER_ICON_STYLE }}
-                type="fill"
+                variant="secondary"
                 onClick={() =>
                   continueWithAgreement(() => {
                     onSocialSignIn(provider);
                   })
                 }
               >
-                {getProviderLabel(provider)}
-              </Button>
-            );
-            const showLastUsed =
-              provider === lastAuthProvider &&
-              (oAuthSSOProviders.length > 1 ||
-                (oAuthSSOProviders.length === 1 && !disableEmailPassword));
-            return showLastUsed ? (
-              <Badge
-                color="var(--ant-color-info)"
-                count={t('betterAuth.signin.lastUsed')}
-                key={provider}
-                styles={{ root: { display: 'block', width: '100%' } }}
+                {getProviderLabel(provider, t)}
+              </Button>,
+              oAuthSSOProviders.length > 1 || !disableEmailPassword,
+            ),
+          )}
+          {socialErrorProvider && (
+            <InlineErrorText>
+              {t('betterAuth.signin.socialFailed', {
+                provider: getProviderName(socialErrorProvider),
+              })}
+            </InlineErrorText>
+          )}
+          {showPasskey &&
+            withLastUsed(
+              PASSKEY_PROVIDER,
+              <Button
+                block
+                disabled={passkeyLoading === 'legacy'}
+                htmlType="button"
+                icon={<Icon icon={KeyRound} />}
+                loading={passkeyLoading === 'current'}
+                size="large"
+                styles={{ icon: PROVIDER_ICON_STYLE }}
+                variant="secondary"
+                onClick={() => continueWithAgreement(() => onPasskeySignIn('current'))}
               >
-                {button}
-              </Badge>
-            ) : (
-              button
-            );
-          })}
+                {t('betterAuth.signin.passkey.button')}
+              </Button>,
+              true,
+            )}
+          {passkeyError && <InlineErrorText>{passkeyError}</InlineErrorText>}
+          {showPasskey && showLegacyPasskey && (
+            <Button
+              block
+              disabled={passkeyLoading === 'current'}
+              htmlType="button"
+              loading={passkeyLoading === 'legacy'}
+              variant="text"
+              onClick={() => continueWithAgreement(() => onPasskeySignIn('legacy'))}
+            >
+              {t('betterAuth.signin.passkey.useLegacy')}
+            </Button>
+          )}
           {showEmailForm && divider}
         </Flexbox>
       )}
@@ -152,30 +225,17 @@ export const SignInEmailStep = ({
         <Alert showIcon description={t('betterAuth.signin.ssoOnlyNoProviders')} type="warning" />
       )}
       {showEmailForm && (
-        <Form
-          form={form}
-          layout="vertical"
-          onFinish={(values) =>
-            continueWithAgreement(() => {
-              void onCheckUser(values as { email: string });
-            })
-          }
-        >
-          <Form.Item
+        <Form form={form} gap={0} layout="vertical">
+          <Form.Field
             name="email"
-            rules={[
-              { message: t('betterAuth.errors.emailRequired'), required: true },
-              {
-                validator: (_, value) => {
-                  if (!value) return Promise.resolve();
-                  const trimmedValue = (value as string).trim();
-                  if (EMAIL_REGEX.test(trimmedValue) || USERNAME_REGEX.test(trimmedValue)) {
-                    return Promise.resolve();
-                  }
-                  return Promise.reject(new Error(t('betterAuth.errors.emailInvalid')));
-                },
-              },
-            ]}
+            style={{ gap: 0, paddingBlock: '0 24px' }}
+            validateOn="submit"
+            validate={(value: string) => {
+              if (!value) return t('betterAuth.errors.emailRequired');
+              const trimmedValue = value.trim();
+              if (EMAIL_REGEX.test(trimmedValue) || USERNAME_REGEX.test(trimmedValue)) return;
+              return t('betterAuth.errors.emailInvalid');
+            }}
           >
             <Input
               autoComplete="username"
@@ -186,9 +246,9 @@ export const SignInEmailStep = ({
               size="large"
               style={{ padding: 6 }}
             />
-          </Form.Item>
+          </Form.Field>
           <AuthAgreement checked={agreementChecked} onChange={setAgreementChecked} />
-          <Button block htmlType="submit" loading={loading} size="large" type="primary">
+          <Button block htmlType="submit" loading={loading} size="large" variant="primary">
             {t('betterAuth.signin.nextStep')}
           </Button>
         </Form>
@@ -218,6 +278,9 @@ export const SignInEmailStep = ({
             </>
           }
         />
+      )}
+      {isSocialOnly && sendError && (
+        <InlineErrorText style={{ marginTop: 12 }}>{sendError}</InlineErrorText>
       )}
       {isSocialOnly && (
         <Text align={'center'} fontSize={13} style={{ marginTop: 12 }} type={'secondary'}>

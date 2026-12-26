@@ -4,9 +4,11 @@ import type {
   Part,
   Tool as GoogleFunctionCallTool,
 } from '@google/genai';
-import { imageUrlToBase64, resolveImageMimeTypeFromBase64 } from '@lobechat/utils';
 
+import { isGeminiVersionAtLeast } from '../../providers/google/modelId';
 import type { ChatCompletionTool, OpenAIChatMessage, UserMessageContentPart } from '../../types';
+import { resolveImageMimeTypeFromBase64 } from '../../utils/imageMimeType';
+import { imageUrlToBase64 } from '../../utils/imageToBase64';
 import { safeParseJSON } from '../../utils/safeParseJSON';
 import { resolveScopedSignature, type SignatureScope } from '../../utils/signatureScope';
 import { isPublicExternalUrl, parseDataUri, validateExternalUrl } from '../../utils/uriParser';
@@ -37,43 +39,35 @@ interface GoogleMessageBuildOptions {
   thoughtSignatureScope?: SignatureScope;
 }
 
-const getGeminiVersion = (model?: string) => {
-  if (!model) return null;
-
-  // Examples:
-  // - gemini-3-flash-preview
-  // - gemini-2.5-flash
-  const match = model.match(/gemini-(\d+)(?:\.(\d+))?/i);
-  if (!match?.[1]) return null;
-
-  const major = Number.parseInt(match[1], 10);
-  const minor = match[2] ? Number.parseInt(match[2], 10) : 0;
-
-  return Number.isFinite(major) && Number.isFinite(minor) ? { major, minor } : null;
-};
-
 /**
  * External HTTP / Signed URLs support varies by model generation.
- * In practice, Gemini 3+ supports `fileData.fileUri` for external URLs reliably,
- * while earlier models often require `inlineData`.
- * Returns false for unversioned model IDs (e.g. gemini-pro) to avoid request failures.
+ * In practice, Gemini 3+ (including unversioned post-Gemini-4 models such as `gemini-helium`)
+ * supports `fileData.fileUri` for external URLs reliably, while earlier models often require
+ * `inlineData`. Returns false for legacy unversioned IDs (e.g. `gemini-pro`).
  */
-const supportsExternalUrlFileData = (model?: string) => {
-  const version = getGeminiVersion(model);
-  if (!version) return false;
-  return version.major >= 3;
-};
+const supportsExternalUrlFileData = (model?: string) => isGeminiVersionAtLeast(model, 3);
 
 /**
- * Gemini 3.5+ requires the model-generated function call ID on the matching response.
+ * Gemini 3.5+ (including unversioned post-Gemini-4 models such as `gemini-helium`) requires
+ * the model-generated function call ID on the matching response.
  * @see https://ai.google.dev/gemini-api/docs/generate-content/function-calling
  */
-const supportsFunctionCallId = (model?: string) => {
-  const version = getGeminiVersion(model);
-  if (!version) return false;
+const supportsFunctionCallId = (model?: string) => isGeminiVersionAtLeast(model, 3, 5);
 
-  return version.major > 3 || (version.major === 3 && version.minor >= 5);
+/**
+ * Magic-byte sniffing cannot tell audio-only containers from video ones, so an
+ * `.m4a` voice note (`ftypmp42`) is detected as `video/mp4`. Vertex AI
+ * intermittently rejects such audio-only payloads with 400 INVALID_ARGUMENT,
+ * while `audio/mp4` succeeds consistently.
+ */
+const AUDIO_CONTAINER_MIME_TYPES: Record<string, string> = {
+  'video/mp4': 'audio/mp4',
+  'video/ogg': 'audio/ogg',
+  'video/webm': 'audio/webm',
 };
+
+const toAudioContainerMimeType = (mimeType: string) =>
+  AUDIO_CONTAINER_MIME_TYPES[mimeType] ?? mimeType;
 
 const buildExternalUrlFileDataPart = async (
   url: string,
@@ -233,7 +227,7 @@ export const buildGooglePart = async (
             : recordedMimeType || urlMimeType || 'audio/mp3';
 
         return {
-          inlineData: { data: urlBase64, mimeType: resolvedMimeType },
+          inlineData: { data: urlBase64, mimeType: toAudioContainerMimeType(resolvedMimeType) },
           thoughtSignature: GEMINI_MAGIC_THOUGHT_SIGNATURE,
         };
       }

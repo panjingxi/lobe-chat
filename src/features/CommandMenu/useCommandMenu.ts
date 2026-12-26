@@ -1,27 +1,32 @@
 import { useDebounce } from 'ahooks';
 import { useTheme as useNextThemesTheme } from 'next-themes';
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import useSWR from 'swr';
 
-import { isDesktop } from '@/const/version';
 import type { FtsSearchResult } from '@/database/repositories/ftsSearch';
+import { useOpenCreateAgentModal } from '@/features/AgentIdentityModal/useOpenCreateAgentModal';
+import { createTaskModal } from '@/features/AgentTasks/CreateTaskModal';
+import { taskDetailPath } from '@/features/AgentTasks/shared/taskDetailPath';
+import { buildAgentSendMessagePath } from '@/features/Conversation/utils/urlMessageSend';
 import { useCreateMenuItems } from '@/features/HomeSidebar/hooks';
 import { useCreateNewModal } from '@/features/LibraryModal';
 import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
 import { usePermission } from '@/hooks/usePermission';
 import { useGroupWizard } from '@/layout/GlobalProvider/GroupWizardProvider';
 import { lambdaClient } from '@/libs/trpc/client';
-import { electronSystemService } from '@/services/electron/system';
-import { useAgentStore } from '@/store/agent';
-import { builtinAgentSelectors } from '@/store/agent/selectors/builtinAgentSelectors';
 import { useChatStore } from '@/store/chat';
 import { topicSelectors } from '@/store/chat/selectors';
 import { useGlobalStore } from '@/store/global';
 import { globalHelpers } from '@/store/global/helpers';
-import { useHomeStore } from '@/store/home';
+import { openTrustedExternalUrl } from '@/utils/openTrustedExternalUrl';
 
 import { useCommandMenuContext } from './CommandMenuContext';
 import { type ThemeMode } from './types';
+import {
+  type CommandSearchData,
+  resolveTimeRange,
+  selectCommandSearchView,
+} from './utils/searchFilters';
 
 /**
  * Shared methods for CommandMenu
@@ -37,6 +42,8 @@ export const useCommandMenu = () => {
     setPages,
     typeFilter,
     setTypeFilter,
+    timeRangePreset,
+    sortMode,
     page,
     pathname,
     selectedAgent,
@@ -47,45 +54,79 @@ export const useCommandMenu = () => {
   const navigate = useWorkspaceAwareNavigate();
   const { allowed: canCreate } = usePermission('create_content');
   const { setTheme } = useNextThemesTheme();
-  const createAgent = useAgentStore((s) => s.createAgent);
-  const refreshAgentList = useHomeStore((s) => s.refreshAgentList);
-  const inboxAgentId = useAgentStore(builtinAgentSelectors.inboxAgentId);
+  const openCreateAgentModal = useOpenCreateAgentModal();
   const { openGroupWizard } = useGroupWizard();
   const { createGroupWithMembers, createGroupFromTemplate, createPage } = useCreateMenuItems();
   const { open: openCreateLibraryModal } = useCreateNewModal();
 
-  // Debounce search input to reduce API calls
-  const debouncedSearch = useDebounce(search, { wait: 600 });
+  // Debounce search input to reduce API calls while keeping typing snappy
+  const debouncedSearch = useDebounce(search, { wait: 200 });
 
-  // Search functionality
-  const hasSearch = debouncedSearch.trim().length > 0;
-  const searchQuery = debouncedSearch.trim();
+  // Search functionality (suppress server search when in explicit `>` command mode)
+  const isDebouncedCommandPrefix = debouncedSearch.trimStart().startsWith('>');
+  const searchQuery = isDebouncedCommandPrefix ? '' : debouncedSearch.trim();
+  const hasSearch = searchQuery.length > 0;
+  const timeRange = useMemo(() => resolveTimeRange(timeRangePreset), [timeRangePreset]);
+  const requestKey = JSON.stringify([
+    searchQuery,
+    agentId ?? null,
+    typeFilter ?? null,
+    timeRangePreset,
+    sortMode,
+  ]);
 
   const {
-    data: searchResults,
+    data: searchPayload,
     error: searchError,
-    isLoading: isSearching,
     isValidating: isSearchValidating,
-  } = useSWR<FtsSearchResult[]>(
-    hasSearch ? ['search', searchQuery, agentId, typeFilter] : null,
+    mutate: retrySearch,
+  } = useSWR<CommandSearchData<FtsSearchResult>>(
+    hasSearch ? ['search', requestKey] : null,
     async () => {
       const locale = globalHelpers.getCurrentLanguage();
-      return lambdaClient.search.query.query({
+      const baseParams = {
         agentId,
         // Keep the aggregate response DB-only: marketplace results are reached
         // through the permanent typed-search entries instead of gating every
         // keystroke on three remote marketplace round-trips.
         includeMarketplace: false,
-        limitPerType: typeFilter ? 50 : 5, // Show more results when filtering by type
+        // Goals are not in the full-text index; the server looks them up by
+        // title/requirement only when asked, and the menu renders them.
+        includeGoals: true,
         locale,
         query: searchQuery,
+        sort: sortMode,
+        timeRange,
+      };
+      if (typeFilter === 'topic') {
+        const [topicResults, messageResults] = await Promise.all([
+          lambdaClient.search.query.query({ ...baseParams, limitPerType: 50, type: 'topic' }),
+          lambdaClient.search.query.query({ ...baseParams, limitPerType: 50, type: 'message' }),
+        ]);
+        return { key: requestKey, results: [...topicResults, ...messageResults] };
+      }
+      const results = await lambdaClient.search.query.query({
+        ...baseParams,
+        limitPerType: typeFilter ? 50 : 5, // Show more results when filtering by type
         type: typeFilter,
       });
+      return { key: requestKey, results };
     },
     {
+      keepPreviousData: true,
       revalidateOnFocus: false,
       revalidateOnReconnect: false,
     },
+  );
+  const searchView = useMemo(
+    () =>
+      selectCommandSearchView({
+        data: searchPayload,
+        error: searchError,
+        hasSearch,
+        requestKey,
+      }),
+    [hasSearch, requestKey, searchError, searchPayload],
   );
 
   // Close on Escape key and prevent body scroll
@@ -113,12 +154,8 @@ export const useCommandMenu = () => {
   );
 
   const handleExternalLink = useCallback(
-    async (url: string) => {
-      if (isDesktop) {
-        await electronSystemService.openExternalLink(url);
-      } else {
-        window.open(url, '_blank', 'noopener,noreferrer');
-      }
+    (url: string) => {
+      openTrustedExternalUrl(url);
       onClose();
     },
     [onClose],
@@ -132,50 +169,25 @@ export const useCommandMenu = () => {
     [setTheme, onClose],
   );
 
-  const handleAskLobeAI = useCallback(() => {
-    // Navigate to inbox agent with the message query parameter
-    if (inboxAgentId && search.trim()) {
-      const message = encodeURIComponent(search.trim());
-      navigate(`/agent/${inboxAgentId}?message=${message}`);
-      onClose();
-    }
-  }, [inboxAgentId, search, navigate, onClose]);
-
-  const handleAIPainting = useCallback(() => {
-    // Navigate to painting page with search as prompt
-    if (search.trim()) {
-      const prompt = encodeURIComponent(search.trim());
-      navigate(`/image?prompt=${prompt}`);
-      onClose();
-    }
-  }, [search, navigate, onClose]);
-
   const handleBack = useCallback(() => {
     setPages((prev) => prev.slice(0, -1));
   }, [setPages]);
 
   const handleSendToSelectedAgent = useCallback(() => {
     if (selectedAgent && search.trim()) {
-      const message = encodeURIComponent(search.trim());
-      navigate(`/agent/${selectedAgent.id}?message=${message}`);
+      navigate(buildAgentSendMessagePath(selectedAgent.id, search.trim()));
       setSelectedAgent(undefined);
       onClose();
     }
   }, [selectedAgent, search, navigate, setSelectedAgent, onClose]);
 
-  const handleCreateSession = useCallback(async () => {
+  // Hands off to the create-agent form; the menu closes so the form isn't stacked under it.
+  const handleCreateSession = useCallback(() => {
     if (!canCreate) return;
 
-    const result = await createAgent({});
-    await refreshAgentList();
-
-    // Navigate to the newly created agent
-    if (result.agentId) {
-      navigate(`/agent/${result.agentId}`);
-    }
-
     onClose();
-  }, [canCreate, createAgent, refreshAgentList, navigate, onClose]);
+    openCreateAgentModal();
+  }, [canCreate, onClose, openCreateAgentModal]);
 
   const openNewTopicOrSaveTopic = useChatStore((s) => s.openNewTopicOrSaveTopic);
 
@@ -208,6 +220,19 @@ export const useCommandMenu = () => {
     onClose();
   }, [canCreate, createPage, onClose]);
 
+  const handleCreateTask = useCallback(() => {
+    if (!canCreate) return;
+
+    onClose();
+    createTaskModal({
+      onCreated: (task) => {
+        navigate(taskDetailPath(task.identifier, undefined, task.name));
+      },
+      // The inline composer only mounts in task views; from the command menu it would drop the draft.
+      showInlineToggle: false,
+    });
+  }, [canCreate, onClose, navigate]);
+
   const handleCreateAgentTeam = useCallback(() => {
     if (!canCreate) return;
 
@@ -224,31 +249,32 @@ export const useCommandMenu = () => {
 
   return {
     closeCommandMenu,
-    handleAIPainting,
-    handleAskLobeAI,
     handleBack,
     handleCreateAgentTeam,
     handleCreateLibrary,
     handleCreatePage,
     handleCreateSession,
+    handleCreateTask,
     handleCreateTopic,
     handleExternalLink,
     handleNavigate,
     handleSendToSelectedAgent,
     handleThemeChange,
     hasSearch,
-    hasSearchResponse: searchResults !== undefined,
-    isSearching,
+    hasSearchResponse: searchView.hasCurrentResponse,
+    isSearching: searchView.isInitialLoading,
+    isSearchRefreshing: searchView.isRefreshing,
     isSearchValidating,
     mounted,
     open,
     page,
     pages,
     pathname,
+    retrySearch,
     search,
-    searchError,
+    searchError: searchView.searchError,
     searchQuery,
-    searchResults: searchResults || ([] as FtsSearchResult[]),
+    searchResults: searchView.results,
     selectedAgent,
     setSearch,
     setSelectedAgent,

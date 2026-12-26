@@ -1,20 +1,28 @@
+import { CalculatorApiName, CalculatorIdentifier } from '@lobechat/builtin-tool-calculator';
 import {
   formatBrowserMcpShortLabel,
   formatLinearMcpShortLabel,
+  parseHandMcpTool,
+  resolveHandMcpBuiltinLabel,
 } from '@lobechat/builtin-tool-claude-code/client/labels';
+import { type BuiltinToolApiCopy, getBuiltinToolCopy } from '@lobechat/builtin-tools/toolCopy';
+import { getGoalCommand, isGoalCommandFailed } from '@lobechat/shared-tool-ui/goal-command';
 import type { ChatToolPayloadWithResult } from '@lobechat/types';
-import { t } from 'i18next';
+import { normalizeBuiltinToolIdentifier } from '@lobechat/types';
+import { formatDuration } from '@lobechat/utils';
+import i18next, { t } from 'i18next';
 
 import { LOADING_FLAT } from '@/const/message';
 import type { AssistantContentBlock } from '@/types/index';
 
 import {
-  DURATION_SECONDS_PER_MINUTE,
+  CALCULATOR_EXECUTE_DISPLAY_NAME,
   TIME_MS_PER_SECOND,
   TOOL_API_DISPLAY_NAMES,
   TOOL_HEADLINE_DETAIL_MAX_CHARS,
   TOOL_HEADLINE_DETAIL_TRUNCATE_LEN,
   TOOL_HEADLINE_TRUNCATION_SUFFIX,
+  toRunningDisplayNameKey,
   WORKFLOW_MARKDOWN_HEADING_MAX_LEVEL,
   WORKFLOW_PROSE_HEADLINE_MAX_CHARS,
   WORKFLOW_PROSE_LIST_MARKER_MAX_TAIL_WORD_CHARS,
@@ -22,9 +30,14 @@ import {
   WORKFLOW_PROSE_SOURCE_MIN_CHARS,
   WORKFLOW_TRUNCATE_WORD_BOUNDARY_MIN_RATIO,
 } from './constants';
-import { extractToolKeyword } from './Tool/Inspector/extractToolKeyword';
+import { extractToolKeyword, getShellCommandTitle } from './Tool/Inspector/extractToolKeyword';
+import { isPendingMcpToolResult } from './Tool/toolResultBody';
 
 export const areWorkflowToolsComplete = (tools: ChatToolPayloadWithResult[]): boolean => {
+  // No tools means there is no pending tool execution; returning false here would
+  // leave a tool-less WorkflowCollapse permanently stuck in its streaming state.
+  if (tools.length === 0) return true;
+  if (tools.some((tool) => isPendingMcpToolResult(tool.result))) return false;
   const collapsible = tools.filter((t) => t.intervention?.status !== 'pending');
   if (collapsible.length === 0) return false;
   return collapsible.every((t) => t.result != null && t.result.content !== LOADING_FLAT);
@@ -37,22 +50,54 @@ const toTitleCase = (apiName: string): string => {
     .trim();
 };
 
-export const getToolDisplayName = (apiName: string): string => {
+interface ToolLabelOptions {
+  /** The tool the api belongs to; api names such as `execute` repeat across tools. */
+  identifier?: string;
+  /** Still running: "Running a command" instead of the settled "Ran a command". */
+  isRunning?: boolean;
+}
+
+const getDisplayNameKey = (apiName: string, identifier?: string): string | undefined =>
+  apiName === CalculatorApiName.execute &&
+  identifier &&
+  normalizeBuiltinToolIdentifier(identifier) === CalculatorIdentifier
+    ? CALCULATOR_EXECUTE_DISPLAY_NAME
+    : TOOL_API_DISPLAY_NAMES[apiName];
+
+export const getToolDisplayName = (
+  apiName: string,
+  { identifier, isRunning = false }: ToolLabelOptions = {},
+): string => {
   const linearLabel = formatLinearMcpShortLabel(apiName);
   if (linearLabel) return linearLabel;
 
   // MCP wire names title-case into gibberish ("Mcp  lobe cc  browser navigate"),
   // so the browser tools resolve to their own labels before the fallback.
-  const browserLabel = formatBrowserMcpShortLabel(apiName, (key, defaultValue) =>
-    t(key, { defaultValue, ns: 'chat' }),
+  const browserLabel = formatBrowserMcpShortLabel(
+    apiName,
+    (key, defaultValue) => t(key, { defaultValue, ns: 'chat' }),
+    isRunning,
   );
   if (browserLabel) return browserLabel;
 
+  const handTool = parseHandMcpTool(apiName);
+  if (handTool) {
+    const fallback = isRunning ? handTool.fallback.running : handTool.fallback.settled;
+    if (!handTool.displayNameKey) return fallback;
+    return t(
+      isRunning ? toRunningDisplayNameKey(handTool.displayNameKey) : handTool.displayNameKey,
+      {
+        defaultValue: fallback,
+        ns: 'chat',
+      },
+    );
+  }
+
   const defaultValue = toTitleCase(apiName);
-  const key = TOOL_API_DISPLAY_NAMES[apiName];
+  const key = getDisplayNameKey(apiName, identifier);
   if (!key) return defaultValue;
 
-  return t(key, { defaultValue, ns: 'chat' });
+  return t(isRunning ? toRunningDisplayNameKey(key) : key, { defaultValue, ns: 'chat' });
 };
 
 export const getToolSummaryText = (tools: ChatToolPayloadWithResult[]): string => {
@@ -81,6 +126,7 @@ export const hasToolError = (tools: ChatToolPayloadWithResult[]): boolean => {
 export const getWorkflowCompletionStatus = (
   tools: ChatToolPayloadWithResult[],
 ): 'success' | 'partial' | 'error' => {
+  if (tools.some((tool) => isPendingMcpToolResult(tool.result))) return 'partial';
   const collapsible = tools.filter((t) => t.intervention?.status !== 'pending');
   if (collapsible.length === 0) return 'success';
 
@@ -95,26 +141,99 @@ export const getWorkflowCompletionStatus = (
   return 'partial';
 };
 
+/** Where a call stands. `notRun` was declined or stopped, `pending` waits for approval. */
+type ToolCallPhase = 'notRun' | 'pending' | 'running' | 'settled';
+
+const REGISTERED_COPY_KEY: Record<ToolCallPhase, keyof BuiltinToolApiCopy> = {
+  notRun: 'action',
+  pending: 'action',
+  running: 'running',
+  settled: 'settled',
+};
+
+/** Shared copy has no wording for a pending call, so it reads as in progress, never as done. */
+const isInProgress = (phase: ToolCallPhase) => phase === 'running' || phase === 'pending';
+
+const getToolCallPhase = (tool: ChatToolPayloadWithResult): ToolCallPhase => {
+  const status = tool.intervention?.status;
+  if (status === 'aborted' || status === 'rejected') return 'notRun';
+  if (status === 'pending') return 'pending';
+  const isRunning =
+    tool.result == null ||
+    tool.result.content === LOADING_FLAT ||
+    isPendingMcpToolResult(tool.result);
+  return isRunning ? 'running' : 'settled';
+};
+
+/**
+ * A builtin tool's own per-API copy. Most of it is tense-neutral ("Run command")
+ * and serves both phases; copy that reads as done ("Opened page") has an
+ * in-progress twin under `apiNameRunning`. A tool that registered its own copy
+ * is read from there.
+ */
+export const getBuiltinApiLabel = (
+  translate: (key: string) => string,
+  identifier: string,
+  apiName: string,
+  phase: ToolCallPhase,
+): string => {
+  const registered = getBuiltinToolCopy(identifier, i18next.language)?.apis[apiName];
+  if (registered) return registered[REGISTERED_COPY_KEY[phase]];
+
+  const normalizedIdentifier = normalizeBuiltinToolIdentifier(identifier);
+  if (normalizedIdentifier === 'claude-code') {
+    const handLabel = resolveHandMcpBuiltinLabel(apiName, translate);
+    if (handLabel) return handLabel;
+  }
+
+  const prefix = `builtins.${normalizedIdentifier}`;
+  const running = isInProgress(phase) ? translate(`${prefix}.apiNameRunning.${apiName}`) : '';
+  return running || translate(`${prefix}.apiName.${apiName}`);
+};
+
 /**
  * Identifier-aware action label ("Run command" / 执行命令) — the same builtin
  * per-API copy the collapsed inspector rows use; workflow display name (or
  * title-cased apiName) otherwise.
  */
 const getToolActionLabel = (tool: ChatToolPayloadWithResult): string => {
+  const phase = getToolCallPhase(tool);
   const builtinLabel = tool.identifier
-    ? t(`builtins.${tool.identifier}.apiName.${tool.apiName}`, { defaultValue: '', ns: 'plugin' })
+    ? getBuiltinApiLabel(
+        (key) => t(key, { defaultValue: '', ns: 'plugin' }),
+        tool.identifier,
+        tool.apiName,
+        phase,
+      )
     : '';
-  return builtinLabel || getToolDisplayName(tool.apiName);
+  return (
+    builtinLabel ||
+    getToolDisplayName(tool.apiName, {
+      identifier: tool.identifier,
+      isRunning: isInProgress(phase),
+    })
+  );
 };
 
-/** The single most informative token from the args — never the raw args dump. */
-const getToolKeywordDetail = (tool: ChatToolPayloadWithResult): string => {
+const parseToolArgs = (tool: ChatToolPayloadWithResult): Record<string, unknown> | undefined => {
   try {
-    return extractToolKeyword(JSON.parse(tool.arguments || '{}')) ?? '';
+    return JSON.parse(tool.arguments || '{}');
   } catch {
     // arguments still streaming or invalid
-    return '';
+    return undefined;
   }
+};
+
+/** The most informative text from the args (a readable command line, query, path…) — never the raw args dump. */
+const getToolKeywordDetail = (tool: ChatToolPayloadWithResult): string =>
+  extractToolKeyword(parseToolArgs(tool)) ?? '';
+
+/** An undescribed shell command as what it does ("读取 app.ts"), same as the collapsed inspector row. */
+const getShellCommandHeadlineLine = (tool: ChatToolPayloadWithResult): string => {
+  const title = getShellCommandTitle(parseToolArgs(tool));
+  if (!title) return '';
+  const label = t(`builtins.shellCommand.${title.action}`, { ns: 'plugin' });
+  return title.subject ? `${label} ${title.subject}` : label;
 };
 
 /** Optional progress line from tool-runtime state (pluginState → result.state) or metadata */
@@ -144,11 +263,47 @@ export const getExplicitStepHeadlineLine = (tool: ChatToolPayloadWithResult): st
 };
 
 /**
+ * `/goal` in a CLI agent conversation creates and plans the goal through `lh`
+ * shell calls. While the run streams, that step reads as the goal step it is
+ * ("正在创建目标 <title>") rather than "执行命令 <description>".
+ */
+const getGoalCommandHeadlineLine = (tool: ChatToolPayloadWithResult): string => {
+  if (!tool.arguments?.includes('goal ')) return '';
+
+  let command: unknown;
+  try {
+    command = JSON.parse(tool.arguments).command;
+  } catch {
+    // arguments still streaming or invalid
+    return '';
+  }
+  const goalCommand = typeof command === 'string' ? getGoalCommand(command) : undefined;
+  if (!goalCommand) return '';
+
+  const status =
+    tool.result == null || tool.result.content === LOADING_FLAT
+      ? 'loading'
+      : isGoalCommandFailed(tool.result)
+        ? 'failed'
+        : 'completed';
+  const label = t(`builtins.goalCommand.${goalCommand.kind}.${status}`, { ns: 'plugin' });
+  const title = goalCommand.kind === 'create' ? goalCommand.title : undefined;
+
+  return title ? `${label} ${title}` : label;
+};
+
+/**
  * C — action label + one keyword (no explicit step). This is the shining line
  * of a RUNNING collapsed workflow, so it reads as a sentence ("执行命令
  * monthly.ts"), never as a raw args dump.
  */
 export const getToolFallbackHeadlineLine = (tool: ChatToolPayloadWithResult): string => {
+  const goalHeadline = getGoalCommandHeadlineLine(tool);
+  if (goalHeadline) return goalHeadline;
+
+  const commandHeadline = getShellCommandHeadlineLine(tool);
+  if (commandHeadline) return commandHeadline;
+
   const label = getToolActionLabel(tool);
   const keyword = getToolKeywordDetail(tool);
   return keyword ? `${label} ${keyword}` : label;
@@ -324,79 +479,38 @@ export const getWorkflowStreamingHeadlineState = (
   return { kind: 'idle' };
 };
 
-export const formatReasoningDuration = (ms: number): string => {
-  const totalSeconds = Math.round(ms / TIME_MS_PER_SECOND);
-  if (totalSeconds < DURATION_SECONDS_PER_MINUTE) return `${totalSeconds}s`;
-  const minutes = Math.floor(totalSeconds / DURATION_SECONDS_PER_MINUTE);
-  const seconds = totalSeconds % DURATION_SECONDS_PER_MINUTE;
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
-};
+/**
+ * Hour-scale turns roll up to "4h 11m": seconds are noise next to hours, and a
+ * bare "251m 49s" makes the reader do the division themselves.
+ */
+export const formatReasoningDuration = (ms: number): string =>
+  formatDuration(Math.round(ms / TIME_MS_PER_SECOND) * TIME_MS_PER_SECOND, { trimZero: true });
 
-const WORKFLOW_SUMMARY_TOP_N = 3;
-
+/**
+ * Collapsed-workflow summary: the total number of tool calls, nothing more.
+ * A per-tool breakdown ("Ran a command (62), Read output (2)") is detail the
+ * expanded list already carries — the fold only needs the scale of the work.
+ */
 export const getWorkflowSummaryText = (blocks: AssistantContentBlock[]): string => {
-  const tools = blocks.flatMap((b) => b.tools ?? []);
+  const totalCalls = blocks.reduce((sum, block) => sum + (block.tools?.length ?? 0), 0);
 
-  const groups = new Map<string, { count: number }>();
-  for (const tool of tools) {
-    const existing = groups.get(tool.apiName) || { count: 0 };
-    existing.count++;
-    groups.set(tool.apiName, existing);
-  }
-
-  const entries = [...groups.entries()];
-  const totalKinds = entries.length;
-  const totalCalls = entries.reduce((sum, [, { count }]) => sum + count, 0);
-
-  const formatToolPart = ([apiName, info]: [string, { count: number }]): string => {
-    const name = getToolDisplayName(apiName);
-    return info.count > 1 ? `${name} (${info.count})` : name;
-  };
-
-  // List all kinds when few; truncate to top N (by call count) when many.
-  // "+1 more" reads awkwardly, so we only collapse when there are ≥2 extra kinds beyond top N.
-  const displayedEntries =
-    totalKinds <= WORKFLOW_SUMMARY_TOP_N + 1
-      ? entries
-      : [...entries].sort(([, a], [, b]) => b.count - a.count).slice(0, WORKFLOW_SUMMARY_TOP_N);
-
-  // The tool list, e.g. "Task Create (5), Edit (4), Read (2)".
-  let toolsText = displayedEntries.map(formatToolPart).join(', ');
-
-  // Append "across N tools" when the list is truncated — otherwise it duplicates the visible list.
-  if (displayedEntries.length < totalKinds) {
-    toolsText += ` ${t('workflow.summaryAcrossTools', {
-      count: totalKinds,
-      defaultValue: 'across {{count}} tools',
+  if (totalCalls > 0)
+    return t('workflow.summaryCallsTotal', {
+      count: totalCalls,
+      defaultValue_one: '{{count}} call',
+      defaultValue_other: '{{count}} calls',
       ns: 'chat',
-    })}`;
-  }
+    });
 
-  // Lead with the total call count when a tool was called more than once — it's the most
-  // useful signal, so it goes first ("15 calls: …"). When totalCalls equals totalKinds the
-  // count is redundant with the list, so we just show the list.
-  const segments: string[] =
-    totalKinds > 1 && totalCalls > totalKinds
-      ? [
-          t('workflow.summaryCallsLead', {
-            count: totalCalls,
-            defaultValue: '{{count}} calls: {{tools}}',
-            ns: 'chat',
-            tools: toolsText,
-          }),
-        ]
-      : [toolsText];
-
-  let result = segments.join(' · ');
-
+  // Thinking-only workflows have no calls to count — fall back to the reasoning time
+  // so the collapsed row is never blank.
   const totalReasoningMs = blocks.reduce((sum, b) => sum + (b.reasoning?.duration ?? 0), 0);
-  if (totalReasoningMs > 0) {
-    result += ` · ${t('workflow.thoughtForDuration', {
+  if (totalReasoningMs > 0)
+    return t('workflow.thoughtForDuration', {
       defaultValue: 'Thought for {{duration}}',
       duration: formatReasoningDuration(totalReasoningMs),
       ns: 'chat',
-    })}`;
-  }
+    });
 
-  return result;
+  return '';
 };

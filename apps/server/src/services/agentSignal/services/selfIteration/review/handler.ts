@@ -5,13 +5,32 @@ import { SpanStatusCode } from '@lobechat/observability-otel/api';
 import { tracer } from '@lobechat/observability-otel/modules/agent-signal';
 import { createAgentSignalSelfIterationPrompt } from '@lobechat/prompts';
 import { isNonEmptyString } from '@lobechat/utils';
+import debug from 'debug';
 
 import type { LobeChatDatabase } from '@/database/type';
 
+import { AGENT_SIGNAL_DEFAULTS } from '../../../constants';
 import { defineSourceHandler } from '../../../runtime/middleware';
 import { enqueueSelfIterationRun } from '../dispatch/enqueueSelfIterationRun';
+import { resolveSelfIterationResponseLanguage } from '../dispatch/resolveResponseLanguage';
 import { buildNightlyReviewSourceId, ReviewRunStatus } from '../types';
 import type { CollectNightlyReviewContextInput, NightlyReviewContext } from './collect';
+
+const log = debug('lobe-server:agent-signal:nightly-review');
+
+/**
+ * Describes a refused nightly topic claim for skip details and logs.
+ *
+ * Before:
+ * - `'exhausted'`
+ *
+ * After:
+ * - `"Nightly review topic limit reached (50 topics per night)."`
+ */
+export const describeNightlyTopicQuotaDenial = (reason: 'exhausted' | 'unavailable') =>
+  reason === 'exhausted'
+    ? `Nightly review topic limit reached (${AGENT_SIGNAL_DEFAULTS.nightlyReviewTopicLimitPerUser} topics per night).`
+    : 'Nightly review topic limit unavailable; skipped to stay within the limit.';
 
 /**
  * Validated nightly review request payload consumed by the handler.
@@ -49,6 +68,8 @@ export interface NightlyReviewSourceGuardInput extends NightlyReviewSourcePayloa
 export interface NightlyReviewSourceHandlerResult extends Record<string, unknown> {
   /** Stable agent id being reviewed when payload validation succeeds. */
   agentId?: string;
+  /** Human-readable skip detail, e.g. when the nightly topic quota is used up. */
+  detail?: string;
   /** Stable guard key used for idempotency when payload validation succeeds. */
   guardKey?: string;
   /** User-local date in YYYY-MM-DD form when payload validation succeeds. */
@@ -56,11 +77,18 @@ export interface NightlyReviewSourceHandlerResult extends Record<string, unknown
   /** Operation id of the enqueued background self-iteration run, when dispatched. */
   operationId?: string;
   /** Machine-readable skip reason for non-dispatched runs. */
-  reason?: 'gate_disabled' | 'invalid_payload';
+  reason?:
+    | 'gate_disabled'
+    | 'invalid_payload'
+    | 'no_skill_signal'
+    | 'topic_quota_exhausted'
+    | 'topic_quota_unavailable';
   /** Review window end as an ISO string when payload validation succeeds. */
   reviewWindowEnd?: string;
   /** Review window start as an ISO string when payload validation succeeds. */
   reviewWindowStart?: string;
+  /** Operation id of the Skill Curator run saving a repeated job, when one was found. */
+  skillOperationId?: string;
   /** Source id that triggered the run. */
   sourceId?: string;
   /** Coarse run status for observability and retry semantics. */
@@ -79,16 +107,40 @@ export interface CreateNightlyReviewSourceHandlerDependencies {
   canRunReview: (input: NightlyReviewSourceGuardInput) => Promise<boolean>;
   /** Collects bounded digest context without mutating shared resources. */
   collectContext: (input: CollectNightlyReviewContextInput) => Promise<NightlyReviewContext>;
+  /**
+   * Finds one job the agent keeps repeating and starts a Skill Curator run for it. The review
+   * itself never writes a new skill: it only sees digests, the curator reads the conversations.
+   *
+   * @default no skill run (tests and evals)
+   */
+  curateRepeatedJob?: (
+    input: NightlyReviewSourceGuardInput,
+  ) => Promise<{ operationId?: string } | undefined>;
   /** Postgres handle used by the dispatch helper to enqueue the execAgent run. */
   db: LobeChatDatabase;
   /** Enqueues the async self-iteration run. Overridable for tests. */
   dispatch?: typeof enqueueSelfIterationRun;
+  /**
+   * Whether the owner switched Labs → Self-evolving off themselves. For them the night only saves
+   * a repeated job as a skill (see `curateRepeatedJob`): no review run, so no memory writes or
+   * prompt proposals. Everyone else, the switch untouched included, gets the full review.
+   *
+   * @default treated as not switched off
+   */
+  hasTurnedSelfLearningOff?: (userId: string) => Promise<boolean>;
   /**
    * Maximum self-iteration runtime steps.
    *
    * @default builtin agent default
    */
   maxSteps?: number;
+  /**
+   * Resolves the owner's response language for user-visible run output.
+   * Overridable for tests.
+   *
+   * @default reads the user's `responseLanguage` setting
+   */
+  resolveResponseLanguage?: typeof resolveSelfIterationResponseLanguage;
   /** Workspace id, threaded so the enqueued run targets the correct workspace. */
   workspaceId?: string;
 }
@@ -275,6 +327,50 @@ export const createNightlyReviewSourceHandler = (
           };
         }
 
+        const skillRun = await runNightlyReviewSpan(
+          'agent_signal.nightly_review.curate_repeated_job',
+          {
+            'agent.signal.agent_id': payload.agentId,
+            'agent.signal.source_id': source.sourceId,
+            'agent.signal.user_id': payload.userId,
+          },
+          async () => {
+            try {
+              return await deps.curateRepeatedJob?.(guardInput);
+            } catch (error) {
+              // The review does not depend on it, and the guard is already taken for the night.
+              console.error('[AgentSignal] nightly skill curation failed', error);
+              return;
+            }
+          },
+          (span, result) => {
+            span.setAttribute('agent.signal.nightly.skill_run_started', Boolean(result));
+          },
+        );
+        const skillOperation = skillRun?.operationId
+          ? { skillOperationId: skillRun.operationId }
+          : {};
+
+        if (await deps.hasTurnedSelfLearningOff?.(payload.userId)) {
+          if (skillRun) {
+            return { ...baseResult, ...skillOperation, status: ReviewRunStatus.Dispatched };
+          }
+
+          log(
+            'skip nightly review user=%s agent=%s date=%s: no repeated job',
+            payload.userId,
+            payload.agentId,
+            payload.localDate,
+          );
+
+          return {
+            ...baseResult,
+            detail: 'No repeated job to save as a skill.',
+            reason: 'no_skill_signal',
+            status: ReviewRunStatus.Skipped,
+          };
+        }
+
         const context = await runNightlyReviewSpan(
           'agent_signal.nightly_review.collect_context',
           {
@@ -285,6 +381,7 @@ export const createNightlyReviewSourceHandler = (
           () =>
             deps.collectContext({
               agentId: payload.agentId,
+              localDate: payload.localDate,
               reviewWindowEnd: payload.reviewWindowEnd,
               reviewWindowStart: payload.reviewWindowStart,
               userId: payload.userId,
@@ -305,10 +402,38 @@ export const createNightlyReviewSourceHandler = (
           },
         );
 
+        // Every topic this agent had was refused by the user's nightly topic quota: the night's
+        // topic limit is used up by earlier agents, so this review is skipped.
+        if (context.topicQuota && context.topicQuota.admittedTopicCount === 0) {
+          const detail = describeNightlyTopicQuotaDenial(context.topicQuota.reason);
+          log(
+            'skip nightly review user=%s agent=%s date=%s: %s',
+            payload.userId,
+            payload.agentId,
+            payload.localDate,
+            detail,
+          );
+
+          return {
+            ...baseResult,
+            ...skillOperation,
+            detail,
+            reason:
+              context.topicQuota.reason === 'exhausted'
+                ? 'topic_quota_exhausted'
+                : 'topic_quota_unavailable',
+            status: ReviewRunStatus.Skipped,
+          };
+        }
+
+        const responseLanguage = await (
+          deps.resolveResponseLanguage ?? resolveSelfIterationResponseLanguage
+        )(deps.db, payload.userId);
         const prompt = createAgentSignalSelfIterationPrompt({
           agentId: payload.agentId,
           context,
           mode: 'review',
+          responseLanguage,
           sourceId: source.sourceId,
           userId: payload.userId,
           window: {
@@ -354,6 +479,7 @@ export const createNightlyReviewSourceHandler = (
 
         return {
           ...baseResult,
+          ...skillOperation,
           operationId,
           status: ReviewRunStatus.Dispatched,
         };

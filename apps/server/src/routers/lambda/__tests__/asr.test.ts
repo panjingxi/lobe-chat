@@ -1,10 +1,14 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { asrRouter } from '../asr';
+import { FileTooLargeError } from '@/server/modules/S3';
+
+import { asrRouter, MAX_FILE_AUDIO_BYTES } from '../asr';
 
 vi.mock('@/database/core/db-adaptor', () => ({
-  getServerDB: vi.fn(() => ({})),
+  getServerDB: vi.fn(function () {
+    return {};
+  }),
 }));
 
 const transcribeMock = vi.fn();
@@ -14,12 +18,16 @@ vi.mock('@/server/modules/ModelRuntime', () => ({
 
 const findByIdMock = vi.fn();
 vi.mock('@/database/models/file', () => ({
-  FileModel: vi.fn(() => ({ findById: findByIdMock })),
+  FileModel: vi.fn(function () {
+    return { findById: findByIdMock };
+  }),
 }));
 
 const getFileByteArrayMock = vi.fn();
 vi.mock('@/server/services/file', () => ({
-  FileService: vi.fn(() => ({ getFileByteArray: getFileByteArrayMock })),
+  FileService: vi.fn(function () {
+    return { getFileByteArray: getFileByteArrayMock };
+  }),
 }));
 
 const caller = asrRouter.createCaller({ jwtPayload: { userId: 'u1' }, userId: 'u1' } as any);
@@ -50,6 +58,19 @@ describe('asrRouter.transcribe', () => {
     expect(await payload.file.text()).toBe('audio-bytes');
   });
 
+  it('tags the request with the ASR trigger for route attempts and hooks', async () => {
+    await caller.transcribe({
+      audioBase64: Buffer.from('audio-bytes').toString('base64'),
+      model: 'gemini-3.5-transcribe',
+      provider: 'lobehub',
+    });
+
+    expect(transcribeMock.mock.calls[0][1]).toEqual({
+      metadata: { trigger: 'asr' },
+      user: 'u1',
+    });
+  });
+
   it('resolves a fileId by downloading the bytes from storage', async () => {
     findByIdMock.mockResolvedValue({
       fileType: 'audio/mp4',
@@ -62,7 +83,10 @@ describe('asrRouter.transcribe', () => {
 
     expect(res).toEqual({ text: 'hello world' });
     expect(findByIdMock).toHaveBeenCalledWith('file_123');
-    expect(getFileByteArrayMock).toHaveBeenCalledWith('s3-key/meeting.m4a');
+    expect(getFileByteArrayMock).toHaveBeenCalledWith('s3-key/meeting.m4a', {
+      maxBytes: MAX_FILE_AUDIO_BYTES,
+      op: 'asr.transcribe',
+    });
 
     const payload = transcribeMock.mock.calls[0][0];
     expect(payload.fileName).toBe('meeting.m4a');
@@ -114,5 +138,21 @@ describe('asrRouter.transcribe', () => {
     await expect(caller.transcribe({ fileId: 'file_x', model: 'whisper-1' })).rejects.toThrow(
       /no longer available/i,
     );
+  });
+
+  it('answers PAYLOAD_TOO_LARGE when the stored file is over the cap', async () => {
+    findByIdMock.mockResolvedValue({
+      fileType: 'audio/wav',
+      name: 'long.wav',
+      url: 's3-key/long.wav',
+    });
+    getFileByteArrayMock.mockRejectedValue(
+      new FileTooLargeError(MAX_FILE_AUDIO_BYTES + 1, MAX_FILE_AUDIO_BYTES),
+    );
+
+    await expect(
+      caller.transcribe({ fileId: 'file_big', model: 'whisper-1' }),
+    ).rejects.toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+    expect(transcribeMock).not.toHaveBeenCalled();
   });
 });

@@ -5,9 +5,9 @@ import type {
   AgentTopicSharePolicy,
   LobeAgentAgencyConfig,
 } from '@lobechat/types';
+import { isWorkingDirectorySelectionFixed } from '@lobechat/types';
 import { useCallback, useMemo } from 'react';
 
-import { useDeviceList } from '@/features/DeviceManager/useDeviceList';
 import {
   groupExecutionTargetDevices,
   resolveExecutionTargetSelection,
@@ -16,6 +16,7 @@ import { isHeterogeneousSandboxExecutionAvailable } from '@/helpers/executionTar
 import { usePermission } from '@/hooks/usePermission';
 import { useAgentStore } from '@/store/agent';
 import { agentByIdSelectors } from '@/store/agent/selectors';
+import { useDeviceList } from '@/store/device';
 import { useUserStore } from '@/store/user';
 import { userProfileSelectors } from '@/store/user/selectors';
 
@@ -38,7 +39,15 @@ export interface AgentSelectionPoliciesState {
   setExecutionTargetPolicy: (policy: AgentModelSelectionPolicy) => void;
   setModelPolicy: (policy: AgentModelSelectionPolicy) => void;
   setTopicSharePolicy: (policy: AgentTopicSharePolicy) => void;
+  setWorkingDirectoryPolicy: (policy: AgentModelSelectionPolicy) => void;
   topicSharePolicy: AgentTopicSharePolicy;
+  /**
+   * Why the directory cannot be fixed yet, or `undefined` when it can: a
+   * directory only exists on one machine, so the device must be fixed first,
+   * and the agent needs a directory picked on that device.
+   */
+  workingDirectoryFixBlocker?: 'deviceNotFixed' | 'directoryUnset';
+  workingDirectoryPolicy: AgentModelSelectionPolicy;
 }
 
 /**
@@ -68,7 +77,7 @@ export const useAgentSelectionPolicies = (agentId: string): AgentSelectionPolici
   const { allowed: isWorkspaceOwner } = usePermission('edit_others_content');
   const viewerId = useUserStore(userProfileSelectors.userId);
 
-  const { data: devices } = useDeviceList();
+  const { data: devices, isConfirmed: isDeviceListConfirmed } = useDeviceList();
   const publicWorkspaceDevices = useMemo(
     () => groupExecutionTargetDevices(devices).publicWorkspace,
     [devices],
@@ -81,7 +90,17 @@ export const useAgentSelectionPolicies = (agentId: string): AgentSelectionPolici
     configuredTarget: agencyConfig?.executionTarget,
     devices: publicWorkspaceDevices,
     isHeterogeneous: !!heterogeneousType,
+    selectionPolicy: agencyConfig?.executionTargetSelectionPolicy,
   });
+
+  // The selection resolves against the device list; a stored copy may still
+  // hold devices that were since deleted or unshared, so fixing waits for the
+  // server's list rather than pin an unresolvable machine for every member.
+  const canFixSelection =
+    !!executionSelection &&
+    (executionSelection.target !== 'device' || isDeviceListConfirmed) &&
+    (executionSelection.target !== 'sandbox' ||
+      isHeterogeneousSandboxExecutionAvailable(heterogeneousType));
 
   const saveAgencyConfig = useCallback(
     (patch: Partial<LobeAgentAgencyConfig>) =>
@@ -92,12 +111,20 @@ export const useAgentSelectionPolicies = (agentId: string): AgentSelectionPolici
   const setExecutionTargetPolicy = useCallback(
     (policy: AgentModelSelectionPolicy) => {
       if (policy === 'member') {
-        void saveAgencyConfig({ executionTargetSelectionPolicy: 'member' });
+        // A fixed directory only holds on a fixed device; releasing the device
+        // releases the directory too, so re-fixing the device later does not
+        // silently bring back a directory lock nobody re-confirmed.
+        void saveAgencyConfig({
+          executionTargetSelectionPolicy: 'member',
+          ...(agencyConfig?.workingDirectorySelectionPolicy === 'fixed'
+            ? { workingDirectorySelectionPolicy: 'member' }
+            : {}),
+        });
         return;
       }
       // Fixing pins whatever is selected right now, so a run can't fall back to
       // a target the author never chose.
-      if (!executionSelection) return;
+      if (!canFixSelection) return;
 
       void saveAgencyConfig({
         ...(executionSelection.deviceId ? { boundDeviceId: executionSelection.deviceId } : {}),
@@ -105,7 +132,31 @@ export const useAgentSelectionPolicies = (agentId: string): AgentSelectionPolici
         executionTargetSelectionPolicy: 'fixed',
       });
     },
-    [executionSelection, saveAgencyConfig],
+    [
+      agencyConfig?.workingDirectorySelectionPolicy,
+      canFixSelection,
+      executionSelection,
+      saveAgencyConfig,
+    ],
+  );
+
+  const fixedDeviceId =
+    agencyConfig?.executionTargetSelectionPolicy === 'fixed' &&
+    agencyConfig.executionTarget === 'device'
+      ? agencyConfig.boundDeviceId
+      : undefined;
+  const workingDirectoryFixBlocker = !fixedDeviceId
+    ? ('deviceNotFixed' as const)
+    : !agencyConfig?.workingDirByDevice?.[fixedDeviceId]
+      ? ('directoryUnset' as const)
+      : undefined;
+
+  const setWorkingDirectoryPolicy = useCallback(
+    (policy: AgentModelSelectionPolicy) => {
+      if (policy === 'fixed' && workingDirectoryFixBlocker) return;
+      void saveAgencyConfig({ workingDirectorySelectionPolicy: policy });
+    },
+    [saveAgencyConfig, workingDirectoryFixBlocker],
   );
 
   const setModelPolicy = useCallback(
@@ -123,15 +174,17 @@ export const useAgentSelectionPolicies = (agentId: string): AgentSelectionPolici
     // the values shown above come from the same row, so there is nothing
     // meaningful to edit until it loads.
     canEditPolicies: isWorkspaceOwner || (!!agent?.userId && agent.userId === viewerId),
-    canFixExecutionTarget:
-      !!executionSelection &&
-      (executionSelection.target !== 'sandbox' ||
-        isHeterogeneousSandboxExecutionAvailable(heterogeneousType)),
+    canFixExecutionTarget: canFixSelection,
     executionTargetPolicy: agencyConfig?.executionTargetSelectionPolicy ?? 'member',
     modelPolicy: agencyConfig?.modelSelectionPolicy ?? 'member',
     setExecutionTargetPolicy,
     setModelPolicy,
     setTopicSharePolicy,
+    setWorkingDirectoryPolicy,
     topicSharePolicy: agencyConfig?.topicSharePolicy ?? 'member',
+    workingDirectoryFixBlocker,
+    // What members actually get: a stored `fixed` without a fixed device
+    // locks nothing, so it must not read as locked here.
+    workingDirectoryPolicy: isWorkingDirectorySelectionFixed(agencyConfig) ? 'fixed' : 'member',
   };
 };

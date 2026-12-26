@@ -24,7 +24,18 @@ vi.mock('@/database/models/task', () => ({
 // dynamic import the brief service performs after auto-completing a task.
 const cascadeOnCompletion = vi.fn().mockResolvedValue({ failed: [], paused: [], started: [] });
 vi.mock('@/server/services/taskRunner', () => ({
-  TaskRunnerService: vi.fn().mockImplementation(() => ({ cascadeOnCompletion })),
+  TaskRunnerService: vi.fn().mockImplementation(function () {
+    return { cascadeOnCompletion };
+  }),
+}));
+
+const { onBriefResolved } = vi.hoisted(() => ({ onBriefResolved: vi.fn() }));
+vi.mock('@/business/server/brief/onBriefResolved', () => ({ onBriefResolved }));
+
+// Stub tracing writes to assert the action→signal mapping without a DB.
+const { recordFeedback } = vi.hoisted(() => ({ recordFeedback: vi.fn() }));
+vi.mock('@/server/services/llmGenerationTracing', () => ({
+  getLLMGenerationTracingService: () => ({ recordFeedback }),
 }));
 
 describe('BriefService', () => {
@@ -56,9 +67,15 @@ describe('BriefService', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    (AgentModel as any).mockImplementation(() => mockAgentModel);
-    (BriefModel as any).mockImplementation(() => mockBriefModel);
-    (TaskModel as any).mockImplementation(() => mockTaskModel);
+    (AgentModel as any).mockImplementation(function () {
+      return mockAgentModel;
+    });
+    (BriefModel as any).mockImplementation(function () {
+      return mockBriefModel;
+    });
+    (TaskModel as any).mockImplementation(function () {
+      return mockTaskModel;
+    });
     // Default: no downstream tasks unlocked. Specific tests can override.
     mockTaskModel.getUnlockedTasks.mockResolvedValue([]);
     mockBriefModel.findById.mockResolvedValue(null);
@@ -536,6 +553,43 @@ describe('BriefService', () => {
       expect(mockTaskModel.updateStatus).not.toHaveBeenCalled();
     });
 
+    it('hands the resolved brief to onBriefResolved so its source can follow up', async () => {
+      const service = new BriefService(db, userId, 'ws-1');
+      const resolved = { id: 'b8', metadata: { channel: { channelId: 'c1' } }, type: 'decision' };
+      mockBriefModel.resolve.mockResolvedValue(resolved);
+
+      await service.resolve('b8', { action: 'feedback', comment: 'not yet' });
+
+      expect(onBriefResolved).toHaveBeenCalledWith({
+        action: 'feedback',
+        brief: resolved,
+        comment: 'not yet',
+        userId,
+        workspaceId: 'ws-1',
+      });
+    });
+
+    it('keeps the answer when onBriefResolved throws', async () => {
+      const service = new BriefService(db, userId);
+      mockBriefModel.resolve.mockResolvedValue({ id: 'b9', type: 'decision' });
+      onBriefResolved.mockRejectedValueOnce(new Error('channel down'));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      await expect(service.resolve('b9', { action: 'approve' })).resolves.toMatchObject({
+        id: 'b9',
+      });
+    });
+
+    it('does not call onBriefResolved when the brief is not found', async () => {
+      const service = new BriefService(db, userId);
+      mockBriefModel.resolve.mockResolvedValue(null);
+      onBriefResolved.mockClear();
+
+      await service.resolve('missing', { action: 'approve' });
+
+      expect(onBriefResolved).not.toHaveBeenCalled();
+    });
+
     it('should not complete the task if it has been deleted between resolving and updating', async () => {
       const service = new BriefService(db, userId);
       mockBriefModel.resolve.mockResolvedValue({
@@ -548,6 +602,113 @@ describe('BriefService', () => {
       await service.resolve('b7', { action: 'approve' });
 
       expect(mockTaskModel.updateStatus).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('resolve → implicit feedback', () => {
+    const briefWithTracing = (extra: Record<string, unknown>) => ({
+      id: 'b1',
+      metadata: { tracingId: 'trace-1' },
+      taskId: 'task-1',
+      type: 'decision',
+      ...extra,
+    });
+
+    it('reports a positive signal when a brief is approved', async () => {
+      const service = new BriefService(db, userId);
+      mockBriefModel.resolve.mockResolvedValue(briefWithTracing({ type: 'insight' }));
+
+      await service.resolve('b1', { action: 'approve' });
+
+      expect(recordFeedback).toHaveBeenCalledWith(
+        'user-1',
+        'trace-1',
+        {
+          data: { briefType: 'insight', hasComment: false },
+          signal: 'positive',
+          source: 'brief_approved',
+        },
+        undefined,
+      );
+    });
+
+    it('reports a negative signal carrying the comment flag for feedback actions', async () => {
+      const service = new BriefService(db, userId);
+      mockBriefModel.resolve.mockResolvedValue(briefWithTracing({}));
+
+      await service.resolve('b1', { action: 'feedback', comment: 'tighten it' });
+
+      expect(recordFeedback).toHaveBeenCalledWith(
+        'user-1',
+        'trace-1',
+        {
+          data: { briefType: 'decision', hasComment: true },
+          signal: 'negative',
+          source: 'brief_feedback',
+        },
+        undefined,
+      );
+    });
+
+    it('reports a negative signal for ignore', async () => {
+      const service = new BriefService(db, userId);
+      mockBriefModel.resolve.mockResolvedValue(briefWithTracing({}));
+
+      await service.resolve('b1', { action: 'ignore' });
+
+      expect(recordFeedback).toHaveBeenCalledWith(
+        'user-1',
+        'trace-1',
+        expect.objectContaining({ signal: 'negative', source: 'brief_ignored' }),
+        undefined,
+      );
+    });
+
+    it('falls back to a neutral signal for ambiguous actions', async () => {
+      const service = new BriefService(db, userId);
+      mockBriefModel.resolve.mockResolvedValue(briefWithTracing({}));
+
+      await service.resolve('b1', { action: 'acknowledge' });
+
+      expect(recordFeedback).toHaveBeenCalledWith(
+        'user-1',
+        'trace-1',
+        expect.objectContaining({ signal: 'neutral', source: 'brief_acknowledge' }),
+        undefined,
+      );
+    });
+
+    it('records feedback in the brief workspace scope', async () => {
+      const service = new BriefService(db, userId, 'workspace-1');
+      mockBriefModel.resolve.mockResolvedValue(briefWithTracing({}));
+
+      await service.resolve('b1', { action: 'approve' });
+
+      expect(recordFeedback).toHaveBeenCalledWith(
+        'user-1',
+        'trace-1',
+        expect.objectContaining({ signal: 'positive', source: 'brief_approved' }),
+        'workspace-1',
+      );
+    });
+
+    it('does not report feedback for briefs without a tracingId', async () => {
+      const service = new BriefService(db, userId);
+      mockBriefModel.resolve.mockResolvedValue({ id: 'b9', taskId: null, type: 'insight' });
+
+      await service.resolve('b9', { action: 'approve' });
+
+      expect(recordFeedback).not.toHaveBeenCalled();
+    });
+
+    it('never lets a tracing failure break brief resolution', async () => {
+      const service = new BriefService(db, userId);
+      mockBriefModel.resolve.mockResolvedValue(briefWithTracing({}));
+      recordFeedback.mockRejectedValueOnce(new Error('db down'));
+
+      const brief = await service.resolve('b1', { action: 'ignore' });
+
+      expect(brief).not.toBeNull();
     });
   });
 });

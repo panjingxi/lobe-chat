@@ -5,8 +5,8 @@ import urlJoin from 'url-join';
 import { FileModel } from '@/database/models/file';
 import { fileEnv } from '@/envs/file';
 import { getRedisConfig } from '@/envs/redis';
-import { initializeRedis, isRedisEnabled } from '@/libs/redis';
-import { FileS3 } from '@/server/modules/S3';
+import { initializeRedis, isRedisEnabled } from '@/server/modules/Redis';
+import { FileS3, type ReadObjectOptions } from '@/server/modules/S3';
 
 import type { FileServiceImpl, PreSignedUpload } from './type';
 
@@ -52,22 +52,40 @@ export class S3StaticFileImpl implements FileServiceImpl {
     return this.s3.deleteFiles(keys);
   }
 
-  async getFileContent(key: string, byteLength?: number): Promise<string> {
+  async listFileKeys(prefix: string, limit?: number): Promise<string[]> {
+    return this.s3.listFileKeys(prefix, limit);
+  }
+
+  async listFileObjects(prefix: string, limit?: number) {
+    return this.s3.listFileObjects(prefix, limit);
+  }
+
+  async getFileContent(
+    key: string,
+    byteLength?: number,
+    options?: ReadObjectOptions,
+  ): Promise<string> {
+    if (options) return this.s3.getFileContent(key, byteLength, options);
     return byteLength === undefined
       ? this.s3.getFileContent(key)
       : this.s3.getFileContent(key, byteLength);
   }
 
-  async getFileByteArray(key: string): Promise<Uint8Array> {
-    return this.s3.getFileByteArray(key);
+  async getFileByteArray(key: string, options?: ReadObjectOptions): Promise<Uint8Array> {
+    return options ? this.s3.getFileByteArray(key, options) : this.s3.getFileByteArray(key);
   }
 
   async createPreSignedUrl(key: string): Promise<string> {
     return this.s3.createPreSignedUrl(key);
   }
 
-  async createPreSignedUpload(key: string): Promise<PreSignedUpload> {
-    return this.s3.createPreSignedUpload(key);
+  async createPreSignedUpload(
+    key: string,
+    options?: { private?: boolean },
+  ): Promise<PreSignedUpload> {
+    return options
+      ? this.s3.createPreSignedUpload(key, undefined, options)
+      : this.s3.createPreSignedUpload(key);
   }
 
   async getFileMetadata(key: string): Promise<{ contentLength: number; contentType?: string }> {
@@ -225,8 +243,23 @@ export class S3StaticFileImpl implements FileServiceImpl {
     return { key };
   }
 
-  async uploadBuffer(key: string, buffer: Buffer, contentType: string): Promise<{ key: string }> {
-    await this.s3.uploadBuffer(key, buffer, contentType);
+  async uploadBuffer(
+    key: string,
+    buffer: Buffer,
+    contentType: string,
+    options?: { abortSignal?: AbortSignal; private?: boolean },
+  ): Promise<{ key: string }> {
+    await this.s3.uploadBuffer(key, buffer, contentType, undefined, options);
     return { key };
+  }
+
+  async uploadStream(
+    key: string,
+    chunks: AsyncIterable<string | Uint8Array>,
+    contentType: string,
+    options?: { abortSignal?: AbortSignal; private?: boolean },
+  ): Promise<{ key: string; size: number }> {
+    const { size } = await this.s3.uploadStream(key, chunks, contentType, options);
+    return { key, size };
   }
 }

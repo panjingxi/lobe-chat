@@ -1,6 +1,9 @@
 import {
+  type FileRefType,
   type FilesTabs,
   type FileUploader,
+  type ResourceCreatorAgent,
+  type ResourceCreatorFilter,
   type ResourceSourceFilter,
   type SortType,
 } from '@/types/files';
@@ -29,6 +32,8 @@ export interface ResourceItem {
   contentPreview?: string | null;
   // Timestamps
   createdAt: Date;
+  /** The agent that made the row on the user's behalf; `null` when the user made it. */
+  creatorAgent?: ResourceCreatorAgent | null;
 
   editorData?: Record<string, any> | null;
   embeddingError?: any | null;
@@ -38,9 +43,13 @@ export interface ResourceItem {
   fileId?: string | null;
   fileType: string;
   finishEmbedding?: boolean;
+  /** Whether any document or file sits under this row, so a page can expand like a folder. */
+  hasChildren?: boolean;
   // Identity
   id: string;
   knowledgeBaseId?: string;
+  /** Knowledge bases the row is filed into; the drive tags rows with them. */
+  knowledgeBaseIds?: string[];
   // Metadata
   metadata?: Record<string, any>;
   // Real ID or temp-resource-{timestamp}-{random}
@@ -48,6 +57,8 @@ export interface ResourceItem {
   name: string;
   // Hierarchy
   parentId?: string | null;
+  /** What a file belongs to; `null` or absent is library material. */
+  refType?: FileRefType | null;
 
   // MIME type or custom/folder, custom/document
   size: number;
@@ -72,8 +83,12 @@ export interface ResourceItem {
 /**
  * Query parameters for fetching resources
  */
-export interface ResourceQueryParams {
+export type ResourceSorter = 'custom' | 'name' | 'createdAt' | 'size';
+
+export interface ResourceQueryParams extends ResourceCreatorFilter {
   category?: FilesTabs;
+  /** Drive listing: uploaded files and the folders that hold them, no pages. */
+  filesOnly?: boolean;
   includeContentPreview?: boolean;
   libraryId?: string;
   limit?: number;
@@ -81,7 +96,7 @@ export interface ResourceQueryParams {
   parentId?: string | null;
   q?: string;
   showFilesInKnowledgeBase?: boolean;
-  sorter?: 'name' | 'createdAt' | 'size';
+  sorter?: ResourceSorter;
   sortType?: SortType;
   /**
    * Origin narrowing driven by the explorer's source filter chips
@@ -101,6 +116,11 @@ export interface ResourceQueryParams {
  */
 export interface CreateFileParams {
   fileType: string;
+  /**
+   * Content hash of the uploaded bytes, required to create the file record.
+   * Optimistic local rows have none.
+   */
+  hash?: string;
   knowledgeBaseId?: string;
   metadata?: Record<string, any>;
   name: string;

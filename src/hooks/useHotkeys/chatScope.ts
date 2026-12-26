@@ -22,30 +22,23 @@ export const useOpenChatSettingsHotkey = () => {
   return useHotkeyById(HotkeyEnum.OpenChatSettings, openChatSettings);
 };
 
-export const useToggleTerminalPanelHotkey = () => {
+/**
+ * `enabled` defaults to the desktop gate, where a local shell always exists.
+ * The web build passes its own condition — there the panel can only open once a
+ * device is connected, so the binding must stay off until one is.
+ */
+export const useToggleTerminalPanelHotkey = (enabled: boolean = isDesktop) => {
   const toggleTerminalPanel = useGlobalStore((s) => s.toggleTerminalPanel);
 
   return useHotkeyById(HotkeyEnum.ToggleTerminalPanel, () => toggleTerminalPanel(), {
     enableOnContentEditable: true,
-    enabled: isDesktop,
+    enabled,
   });
 };
 
 // Note: useRegenerateMessageHotkey has been moved to ConversationStore
 // Note: useDeleteAndRegenerateMessageHotkey has been moved to ConversationStore
 // Note: useDeleteLastMessageHotkey has been moved to ConversationStore
-
-export const useAddUserMessageHotkey = (send: () => void) => {
-  return useHotkeyById(
-    HotkeyEnum.AddUserMessage,
-    () => {
-      send();
-    },
-    {
-      enableOnContentEditable: true,
-    },
-  );
-};
 
 // Register aggregate
 

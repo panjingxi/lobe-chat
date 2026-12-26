@@ -1,7 +1,7 @@
 'use client';
 
 import type { BuiltinInspectorProps } from '@lobechat/types';
-import { createStaticStyles, cx } from 'antd-style';
+import { createStaticStyles, cx } from '@lobehub/ui';
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -19,7 +19,7 @@ export const GetPageContentInspector = memo<BuiltinInspectorProps>(({ isArgument
   return (
     <div className={oneLineEllipsis}>
       <span className={cx(isArgumentsStreaming ? shinyTextStyles.shinyText : styles.done)}>
-        {t('builtins.lobe-page-agent.apiName.getPageContent')}
+        {t('builtins.builtin-page-agent.apiName.getPageContent')}
       </span>
     </div>
   );

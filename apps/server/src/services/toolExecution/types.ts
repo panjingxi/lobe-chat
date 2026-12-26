@@ -1,12 +1,20 @@
 import { type LobeToolManifest } from '@lobechat/context-engine';
 import { type LobeChatDatabase } from '@lobechat/database';
+import type { McpElicitationContinuation } from '@lobechat/mcp-elicitation';
 import {
   type AgentShareVisitorContext,
+  type CancelVirtualSubAgentResult,
   type ChatToolPayload,
+  type ChatTopicBotContext,
   type ClientSecretPayload,
+  type ContextReplayExecutionBinding,
+  type DeviceUnavailableErrorData,
+  type EvalMemoryReference,
   type ExecSubAgentParams,
+  type ExecutionPlan,
   type StepActivatedSkill,
   type StepContextTodoItem,
+  type UserInterventionConfig,
   type WorkRegistrationIntent,
 } from '@lobechat/types';
 
@@ -22,10 +30,22 @@ export interface ToolExecutionMemoryEmbeddingRuntime {
 export interface ServerSubAgentRunParams {
   /** Target agent id; defaults to the parent agent when omitted. */
   agentId?: string;
+  /**
+   * Run detached from the parent (`callSubAgent({ runInBackground })`): the
+   * placeholder is written with the start receipt as its final tool result, and
+   * the child's answer is delivered to the parent as a later message instead of
+   * resuming a parked parent. Only set by `callSubAgent`.
+   */
+  background?: boolean;
   /** Short label shown in the UI (sub-agent thread title). */
   description: string;
   /** Detailed instruction/prompt for the sub-agent run. */
   instruction: string;
+  /**
+   * Continue this earlier `callSubAgent` sub-agent (its isolation thread id)
+   * instead of starting a new one. Only set by `callSubAgent`.
+   */
+  subAgentId?: string;
   /** Optional per-run timeout in milliseconds. */
   timeout?: number;
 }
@@ -45,6 +65,12 @@ export interface ServerSubAgentRunResult {
    * instead of parking the parent — otherwise the parent hangs forever.
    */
   started: boolean;
+  /**
+   * `subAgentId` named a sub-agent that is still running: no child was forked,
+   * the instruction was queued for that run's next step instead. The caller
+   * returns a receipt rather than parking on a result.
+   */
+  steered?: boolean;
   /** The spawned child operation id. */
   subOperationId?: string;
   /** The isolation thread holding the sub-agent's full message trace. */
@@ -69,6 +95,11 @@ export interface ServerSubAgentRunResult {
  * the completion bridge, which backfills the placeholder and resumes the parent.
  */
 export interface ServerSubAgentRunner {
+  /**
+   * Stop a running `callSubAgent` sub-agent this run's agent dispatched in the
+   * same topic (`cancelSubAgent`). Absent when the runtime cannot cancel.
+   */
+  cancel?: (params: { subAgentId: string }) => Promise<CancelVirtualSubAgentResult>;
   run: (params: ServerSubAgentRunParams) => Promise<ServerSubAgentRunResult>;
 }
 
@@ -104,6 +135,14 @@ export interface ServerAgentMemberRunParams {
 
 export interface ServerAgentMemberRunResult {
   /**
+   * Per-member start failure reasons, parallel to the members that failed to
+   * fork. Surfaced to the supervisor's tool result so a speak/broadcast/
+   * delegate/executeAgentTask dispatch failure is diagnosable (e.g. "The model
+   * provider returned an empty completion.") instead of an opaque "failed to
+   * start" — mirrors `ServerSubAgentRunResult.error` (issue #16257).
+   */
+  errors?: string[];
+  /**
    * Whether at least one member op was forked. `false` means every member
    * failed to start — no completion bridge will fire, so the caller must
    * surface an inline tool error instead of parking the parent.
@@ -126,7 +165,29 @@ export interface ServerAgentMemberRunner {
   run: (params: ServerAgentMemberRunParams) => Promise<ServerAgentMemberRunResult>;
 }
 
+/** What the run already has on the active device, built from its state. */
+export interface RunAgentFiles {
+  /** The device the record below describes; discovery on another device starts over. */
+  deviceId?: string;
+  /**
+   * Skill ids the agent has turned off (`project:<name>` for a filesystem
+   * skill), so a discovered skill the user disabled is never offered.
+   */
+  disabledSkillIds?: string[];
+  instructionPaths: string[];
+  /** The bound working directory, its scanned parents, and every directory walked mid-run. */
+  knownDirs: string[];
+  /** Every skill name in the run's pool, so a discovered skill never shadows one. */
+  skillNames: string[];
+}
+
 export interface ToolExecutionContext {
+  abortSignal?: AbortSignal;
+  /**
+   * Whether the calling client renders structured recovery cards for failed
+   * image-generation tool results (`image_tool_error_card` stream feature).
+   */
+  acceptsImageToolErrorCard?: boolean;
   /**
    * Skills activated so far in the conversation (activateSkill /
    * activateTools tool results), extracted by the runtime executors from the
@@ -147,11 +208,17 @@ export interface ToolExecutionContext {
    * mid-run activation always picks from the workspace pool).
    */
   activeDeviceScope?: 'personal' | 'workspace';
+  /**
+   * Agent files the run already has on the active device: the start-of-run
+   * scan plus every mid-run discovery. File tools compare against it before
+   * asking the device for a directory's `AGENTS.md` and skills.
+   */
+  agentFiles?: RunAgentFiles;
   /** Agent ID executing the tool call */
   agentId?: string;
   /**
    * Server-side "call agent member" runner, injected per tool call by the agent
-   * runtime for group orchestration. The `lobe-group-management` server tool
+   * runtime for group orchestration. The `builtin-group-management` server tool
    * calls `agentMember.run(...)` to fork member op(s) and returns a `deferred`
    * result; the member barrier backfills + resumes/finishes the parked supervisor.
    */
@@ -193,6 +260,18 @@ export interface ToolExecutionContext {
    * `messageId`.
    */
   assistantMessageId?: string;
+  /**
+   * See `RuntimeExecutorContext.billingAgentId`. Tool runtimes that trigger
+   * their own billed work stamp it on `spendOrigin.billingAgentId`.
+   */
+  billingAgentId?: string;
+  /**
+   * Who started this run from an IM conversation (`state.principal.actor.bot`): the platform
+   * sender of the message the run answers and whether they are the bot's owner. Built per inbound
+   * message by the bot / messenger routers, so it names the current speaker, not whoever opened
+   * the topic. Absent outside bot conversations.
+   */
+  botContext?: ChatTopicBotContext;
   /** Originating request IP propagated through the operation metadata. */
   clientIp?: string;
   /**
@@ -206,7 +285,7 @@ export interface ToolExecutionContext {
   currentTodos?: StepContextTodoItem[];
   /**
    * Whether the run's execution plan is device-capable (`device` or
-   * `device-unrouted`) — derived from `state.metadata.executionPlan` by the
+   * `device-unrouted`) — derived from `state.plan.execution` by the
    * runtime executors. Device-only skills gate listing/activation/loading on
    * this consistently, so a `device-unrouted` run can activate them before the
    * model routes a device; actual command execution stays gated at the device
@@ -229,15 +308,45 @@ export interface ToolExecutionContext {
    */
   editingGroupId?: string;
   /**
+   * Tool ids offered to the model in this run (operation tool set plus step activations). Lets a
+   * runtime name a follow-up tool in its result only when the model can actually call it.
+   */
+  enabledToolIds?: string[];
+  /**
+   * Optional server-owned embedding runtime for memory search.
+   *
+   * Use when the acting user is synthetic and should not read user key vaults.
+   */
+  /** Server-authored isolated Memory scope of an eval trial. Never a tool argument. */
+  evalMemory?: EvalMemoryReference;
+  /**
    * Legacy agent invocation callback forwarded from RuntimeExecutorContext.
    * Kept for tool runtimes that still dispatch through exec_sub_agent style
    * flows; `lobe-agent.callSubAgent` uses the per-call `subAgent` runner below.
    */
   execSubAgent?: (params: ExecSubAgentParams) => Promise<unknown>;
+  /**
+   * The persisted execution binding this run started under
+   * (`state.binding.executionBinding`). Dispatch compares it with the current
+   * binding to refuse calls only after a real mid-run device/target change.
+   */
+  executionBinding?: ContextReplayExecutionBinding;
+  /**
+   * The run's resolved execution plan. Lets a runtime explain a gate the plan
+   * imposes (e.g. a device-locked run has no device picker) instead of the
+   * gated tool just looking missing.
+   */
+  executionPlan?: ExecutionPlan;
   /** Per-call execution timeout resolved by the agent runtime. */
   executionTimeoutMs?: number;
+  /** Tools the run granted itself beyond the agent's plugins; see `OperationToolSet.grantedToolIds`. */
+  grantedToolIds?: string[];
   /** Current group ID for group chat context */
   groupId?: string | null;
+  /** Eval trials must run on isolated Memory; set even when the scope is missing. */
+  isEval?: boolean;
+  /** Bind this dispatch to the same isolated visitor topic as the parent run. */
+  isolatedVisitorUserId?: string;
   /** Whether this tool call is executing inside an isolated sub-agent run. */
   isSubAgent?: boolean;
   /**
@@ -256,16 +365,18 @@ export interface ToolExecutionContext {
    * {@link localSandbox}.
    */
   localSandboxNetwork?: boolean;
-  /**
-   * Optional server-owned embedding runtime for memory search.
-   *
-   * Use when the acting user is synthetic and should not read user key vaults.
-   */
+  mcpContinuation?: McpElicitationContinuation;
+  memoryEffort?: string;
   memoryEmbeddingRuntime?: ToolExecutionMemoryEmbeddingRuntime;
   /** Memory tool permission from agent chat config */
   memoryToolPermission?: 'read-only' | 'read-write';
   /** Source user message ID used by Agent Signal procedure suppression. */
   messageId?: string;
+  /**
+   * Model driving this run (`state.modelRuntimeConfig.model`). Device commands
+   * export it as `LOBEHUB_MODEL`.
+   */
+  model?: string;
   /**
    * Sink for a Work-registration intent produced as a side-effect inside a tool
    * runtime (e.g. the agentDocuments runtime, whose registration is decoupled
@@ -278,14 +389,32 @@ export interface ToolExecutionContext {
   onWorkRegistration?: (intent: WorkRegistrationIntent) => void;
   /** Agent runtime operation ID for structured tool outcome identity. */
   operationId?: string;
+  /** Project the run belongs to; scopes project knowledge and created tasks. */
+  projectId?: string;
   /**
    * Filesystem skills (name + absolute SKILL.md path) discovered on the
    * execution device. Used by the Skills runtime to load them on demand via the
    * device gateway. Derived from the operation's skill set.
    */
-  projectSkills?: { location: string; name: string; source?: 'device' | 'project' }[];
+  projectSkills?: {
+    description?: string;
+    location: string;
+    name: string;
+    source?: 'device' | 'project';
+  }[];
+  /**
+   * Provider of {@link model} (`state.modelRuntimeConfig.provider`). Device
+   * commands export it as `LOBEHUB_PROVIDER`.
+   */
+  provider?: string;
   /** Root AI runtime operation ID used to aggregate artifacts produced by one run. */
   rootOperationId?: string;
+  /**
+   * Identifiers of the skills in this operation's pool. A library skill is
+   * opt-in per agent, and the pool is where a turn's selection or a share's
+   * grant opted one in without it being turned on in the agent's own config.
+   */
+  runSkillIds?: string[];
   /** Conversation scope captured when the operation was created */
   scope?: string | null;
   /** Server database for LobeHub Skills execution */
@@ -303,6 +432,12 @@ export interface ToolExecutionContext {
   taskId?: string;
   /** Current thread ID for thread-scoped conversations */
   threadId?: string | null;
+  /**
+   * Todo-mutating calls made right before this one with no other tool call in
+   * between, counted by the runtime executors. The lobe-agent todo APIs pause
+   * once it reaches their limit.
+   */
+  todoCallStreak?: number;
   /** Stable LLM tool call ID for structured tool outcome identity. */
   toolCallId?: string;
   toolManifestMap: Record<string, LobeToolManifest>;
@@ -316,6 +451,13 @@ export interface ToolExecutionContext {
   /** Topic ID for sandbox session management */
   topicId?: string;
   userId?: string;
+  /**
+   * The run's approval policy, as the runtime gate read it for this call. A
+   * tool whose effect is itself a grant (`authorizeDeviceCredential`) reads it
+   * to tell a call the policy let through from one a person approved. Absent
+   * outside an agent run, which such a tool must treat as "ask a person".
+   */
+  userInterventionConfig?: UserInterventionConfig;
   /**
    * Device-bound working directory resolved when the operation was created
    * (`resolveDeviceWorkingDirectory`: topic override > workingDirByDevice >
@@ -331,7 +473,7 @@ export interface ToolExecutionContext {
    * Workspace ID that scopes ownership for any model/service the runtime
    * instantiates. When unset the runtime falls back to personal mode
    * (`workspace_id IS NULL`). Threaded from the chat/task router through
-   * `state.metadata.workspaceId` so tool side-effects (createBrief, pinTask,
+   * `state.origin.workspaceId` so tool side-effects (createBrief, pinTask,
    * etc.) land in the same workspace the request originated from.
    */
   workspaceId?: string;
@@ -346,8 +488,20 @@ export interface ToolExecutionResult {
    */
   deferred?: boolean;
   error?: any;
+  /** Structured unavailable-device context preserved through the runtime error envelope. */
+  errorData?: DeviceUnavailableErrorData;
   state?: Record<string, any>;
+  /**
+   * Whether to stop the agent loop after this tool result instead of scheduling
+   * a follow-up LLM step.
+   */
+  stop?: boolean;
   success: boolean;
+  /**
+   * The tool message this call already created for itself; the agent runtime
+   * writes the result into that row instead of creating a second one.
+   */
+  toolMessageId?: string;
   /**
    * Transient Work-registration intent produced by the executor and consumed by
    * the agent runtime (`callTool` / `callToolsBatch`) once the tool call's

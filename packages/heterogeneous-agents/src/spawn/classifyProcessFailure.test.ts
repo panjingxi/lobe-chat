@@ -180,6 +180,31 @@ describe('classifyHeteroProcessFailure', () => {
     ).toMatchObject({ agentType: 'cursor', code: 'auth_required' });
   });
 
+  it.each([
+    'ACP request failed (authenticate): Invalid params: {"message":"Failed to open browser for login. Please visit: https://cursor.com/loginDeepControl?challenge=xxx&uuid=xxx&mode=login&redirectTarget=cli"}',
+    'Error: Failed to open browser for login. Please visit: https://cursor.com/loginDeepControl',
+    'ACP request failed (authenticate): Invalid params: {"message":"Login failed or timed out. Please try again."}',
+    'Error: ACP request timed out: authenticate',
+    'ACP request failed (session/new): Authentication required: {"message":"Authentication required. Please run \'agent login\' first."}',
+  ])('classifies a Cursor ACP sign-in that did not complete: %s', (detail) => {
+    expect(classifyHeteroProcessFailure({ agentType: 'cursor', detail })).toMatchObject({
+      agentType: 'cursor',
+      code: 'auth_required',
+      command: 'agent',
+      message: 'Cursor could not authenticate. Run `agent login`, then retry.',
+      stderr: detail,
+    });
+  });
+
+  it.each([
+    'Cursor ACP exited unexpectedly (code 1, signal null)',
+    'ACP request timed out: session/new',
+    'ACP request failed (session/new): Internal error: {"message":"Failed to initialize session services"}',
+    'ACP request failed (session/load): Session "gone" not found',
+  ])('leaves other Cursor ACP failures unclassified: %s', (detail) => {
+    expect(classifyHeteroProcessFailure({ agentType: 'cursor', detail })).toBeUndefined();
+  });
+
   it('classifies missing Pi and Pi provider credentials', () => {
     expect(
       classifyHeteroProcessFailure({
@@ -287,6 +312,32 @@ describe('classifyHeteroProcessFailure', () => {
         detail: 'Please log in with `amp login` or configure AMP_API_KEY.',
       }),
     ).toMatchObject({ agentType: 'amp', code: 'auth_required', command: 'amp' });
+  });
+
+  it('classifies a spent subscription the CLI reported through its auth layer', () => {
+    // Kimi Code exits with `provider.auth_error` for a quota rejection; signing
+    // in again never clears it, so the quota wording has to win over auth.
+    expect(
+      classifyHeteroProcessFailure({
+        agentType: 'kimi-code',
+        detail:
+          "error: failed to run prompt: provider.auth_error: 403 You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends.",
+      }),
+    ).toMatchObject({
+      agentType: 'kimi-code',
+      code: 'rate_limit',
+      details: { kind: 'usage_limit' },
+      rateLimitInfo: { rateLimitType: 'seven_day', status: 'rejected' },
+    });
+  });
+
+  it('still reads a real Kimi Code sign-in failure as auth', () => {
+    expect(
+      classifyHeteroProcessFailure({
+        agentType: 'kimi-code',
+        detail: 'error: failed to run prompt: provider.auth_error: 401 Unauthorized',
+      }),
+    ).toMatchObject({ agentType: 'kimi-code', code: 'auth_required', command: 'kimi' });
   });
 
   it('returns undefined for unsupported agent types', () => {

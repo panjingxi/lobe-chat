@@ -49,3 +49,48 @@ describe('TaskManifest human assignee (assigneeUserId)', () => {
     );
   });
 });
+
+describe('TaskManifest identifier examples', () => {
+  it('shows the identifier format tasks really get (T-1), never TASK-1', () => {
+    // Models copy the example verbatim; "TASK-2" never resolves, so every call
+    // written from it answered "Task not found".
+    const text = JSON.stringify(TaskManifest);
+
+    expect(text).not.toMatch(/TASK-\d/);
+    expect(text).toMatch(/\bT-1\b/);
+  });
+});
+
+describe('stable task references', () => {
+  it('keeps parameter names and teaches stable ids at every ref input', () => {
+    for (const api of TaskManifest.api) {
+      const properties = (
+        api.parameters as { properties: Record<string, { description?: string }> }
+      ).properties;
+      for (const key of [
+        'identifier',
+        'parentIdentifier',
+        'identifiers',
+        'addDependencies',
+        'removeDependencies',
+      ]) {
+        const property = properties[key];
+        if (property) expect(property.description).toContain('prefer stable ids');
+      }
+    }
+  });
+});
+
+describe('TaskManifest discoverability', () => {
+  it('names scheduling in meta.description, the only text models see before activation', () => {
+    // A user asked a fresh agent "can you set up a scheduled task?". The available-tools
+    // list only showed "Create, list, edit, comment on, and delete tasks", so the model
+    // activated lobe-agent-management instead and answered that scheduling was unsupported.
+    const { description } = TaskManifest.meta;
+
+    expect(description).toMatch(/schedul/i);
+    expect(description).toMatch(/cron/);
+    expect(description).toMatch(/recurring|periodic/);
+    expect(TaskManifest.api.some((api) => api.name === TaskApiName.setTaskSchedule)).toBe(true);
+  });
+});

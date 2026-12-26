@@ -8,7 +8,7 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
     // ---- Resource Library Files (highest priority — most user files live here) ----
     {
       description:
-        "List files from the user's resource library. This is where most user-uploaded files live (images, PDFs, documents, etc.). Files here are NOT in any knowledge base yet. Supports filtering by category and search query. **Use this first when the user asks about their files.**",
+        "List files from the user's resource library. This is where most user-uploaded files live (images, PDFs, documents, etc.). Files already added to a knowledge base are NOT listed here — use viewKnowledgeBase for those. Supports filtering by category and search query. **Use this first when looking for a file in the user's library.**",
       name: KnowledgeBaseApiName.listFiles,
       parameters: {
         properties: {
@@ -58,7 +58,7 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
     // ---- Knowledge Base Visibility ----
     {
       description:
-        'List all knowledge bases available to the current user. Returns name, description, and metadata for each knowledge base. Use this only when the user explicitly asks about knowledge bases.',
+        'List all knowledge bases available to the current user. Returns name, description, and metadata for each knowledge base. Use this when the user asks about knowledge bases, or to find a library file that listFiles did not return.',
       name: KnowledgeBaseApiName.listKnowledgeBases,
       parameters: {
         properties: {},
@@ -68,7 +68,7 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
     },
     {
       description:
-        'View a specific knowledge base and list its files and documents with pagination. Returns the knowledge base metadata along with a page of items.',
+        'View a specific knowledge base and list its files, documents and folders with pagination. Items inside a folder are listed by path (e.g. "okx/rest.md"). Pass parentId to browse one folder instead of every level.',
       name: KnowledgeBaseApiName.viewKnowledgeBase,
       parameters: {
         properties: {
@@ -89,6 +89,11 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
             minimum: 0,
             type: 'number',
           },
+          parentId: {
+            description:
+              'List only the direct children of this folder: the ID of a custom/folder item from a previous listing of the same knowledge base. Omit to list items at every level.',
+            type: 'string',
+          },
         },
         required: ['id'],
         type: 'object',
@@ -97,7 +102,7 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
     // ---- Search & Read ----
     {
       description:
-        'Search the knowledge base. Returns two result types: (1) <files> — uploaded files matched by semantic vector search at chunk-level (file_* IDs); (2) <documents> — inline notes/documents matched by full-text BM25 search at document-level (docs_* IDs). Use this to discover relevant content first, then call readKnowledge with the returned IDs to get full content. Resolve pronouns/references to concrete entities for best vector recall.',
+        'Search the knowledge base. Returns two result types: (1) <files> — uploaded files matched by semantic vector search at chunk-level (file_* IDs); (2) <documents> — inline notes/documents matched by full-text BM25 search at document-level (docs_* IDs). Only covers knowledge bases attached to and enabled for this agent (plus, in task runs, knowledge bases enabled on the task project) — a knowledge base or document you just created is not searchable until it is attached and enabled; if readKnowledge or viewKnowledgeBase is among your available tools, read or browse those directly instead, otherwise tell the user. Use this to discover relevant content first, then call readKnowledge with the returned IDs to get full content. Resolve pronouns/references to concrete entities for best vector recall.',
       name: KnowledgeBaseApiName.searchKnowledgeBase,
       parameters: {
         properties: {
@@ -121,7 +126,7 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
     },
     {
       description:
-        'Read the full content of specific resources from the knowledge base. Accepts both file IDs (file_*) for uploaded files and document IDs (docs_*) for inline documents created via createDocument. Use this after searchKnowledgeBase or viewKnowledgeBase to get complete content. You can read multiple resources at once.',
+        'Read the content of specific resources from the knowledge base, one bounded window per file. Accepts both file IDs (file_*) for uploaded files and document IDs (docs_*) for inline documents created via createDocument. Use this after searchKnowledgeBase or viewKnowledgeBase. Each call returns at most `limit` lines (default 400) and about 10,000 characters per file; when the result says truncated="true", call again with the suggested offset to continue. Prefer searchKnowledgeBase to locate the relevant part first, and do not re-read a file you have already read in this conversation.',
       name: KnowledgeBaseApiName.readKnowledge,
       parameters: {
         properties: {
@@ -132,6 +137,19 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
               type: 'string',
             },
             type: 'array',
+          },
+          limit: {
+            description:
+              'Maximum number of lines to return per file (default 400, max 2000). Applies to every file in fileIds. Output is additionally capped at about 10,000 characters per file.',
+            maximum: 2000,
+            minimum: 1,
+            type: 'number',
+          },
+          offset: {
+            description:
+              '1-based line number to start reading from (default 1). Applies to every file in fileIds, so page one file per call when their suggested offsets differ. Use the offset suggested in a previous truncated result to read the next window.',
+            minimum: 1,
+            type: 'number',
           },
         },
         required: ['fileIds'],
@@ -160,7 +178,8 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
     },
     {
       description:
-        'Delete a knowledge base by ID. This will remove the knowledge base and its file associations. Use with caution.',
+        'Permanently delete a knowledge base by ID, together with the files that belong only to it. Files that are also in other knowledge bases are kept. This cannot be undone. The user is always asked to confirm first, even in auto-run mode, so tell the user what you are deleting and why.',
+      humanIntervention: 'always',
       name: KnowledgeBaseApiName.deleteKnowledgeBase,
       parameters: {
         properties: {
@@ -197,6 +216,35 @@ export const KnowledgeBaseManifest: BuiltinToolManifest = {
           },
         },
         required: ['knowledgeBaseId', 'title', 'content'],
+        type: 'object',
+      },
+    },
+    {
+      description:
+        'Edit an existing text/markdown document in a knowledge base in place: replace its content, rename it, or move it under another folder. The document keeps its ID, so existing references stay valid — use this instead of creating a new document to revise one; createDocument only creates new documents. Get the documentId from documents[].documentId in searchKnowledgeBase results or from the item list of viewKnowledgeBase. Provide at least one of title, content or parentId; omitted fields are left unchanged, so to only rename or move a document, do not send content. Only documents created as notes (custom/document) can be edited; uploaded files such as parsed PDFs cannot.',
+      name: KnowledgeBaseApiName.updateDocument,
+      parameters: {
+        properties: {
+          content: {
+            description:
+              'New full text or markdown content. It replaces the whole current body, so read the document first with readKnowledge and send the complete revised text. Omit to keep the current content.',
+            type: 'string',
+          },
+          documentId: {
+            description: 'The ID of the document to edit (docs_*).',
+            type: 'string',
+          },
+          parentId: {
+            description:
+              'Optional ID of a folder in the same knowledge base to move this document under. Omit to keep its current location.',
+            type: 'string',
+          },
+          title: {
+            description: 'New title of the document. Omit to keep the current title.',
+            type: 'string',
+          },
+        },
+        required: ['documentId'],
         type: 'object',
       },
     },

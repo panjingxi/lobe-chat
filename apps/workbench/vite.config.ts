@@ -13,7 +13,6 @@ import {
   sharedRendererDefine,
   sharedRendererPlugins,
 } from '../../plugins/vite/sharedRendererConfig';
-import { vercelSkewProtection } from '../../plugins/vite/vercelSkewProtection';
 import { createViteWatchOptions } from '../../plugins/vite/watchOptions';
 
 const repoRoot = path.resolve(__dirname, '../..');
@@ -32,6 +31,7 @@ export default defineConfig({
     reportCompressedSize: false,
     rolldownOptions: {
       output: createSharedRolldownOutput({ strictExecutionOrder: true }),
+      preserveEntrySignatures: 'allow-extension',
     },
   },
   define: {
@@ -47,7 +47,6 @@ export default defineConfig({
       projects: [path.resolve(repoRoot, 'tsconfig.json')],
       root: repoRoot,
     }),
-    vercelSkewProtection(),
     viteEnvRestartKeys(['APP_URL']),
     ...sharedRendererPlugins({ platform: 'mobile' }),
   ].filter(Boolean) as PluginOption[],

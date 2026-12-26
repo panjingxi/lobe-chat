@@ -1,5 +1,5 @@
 import { AUTH_REQUIRED_HEADER } from '@lobechat/desktop-bridge';
-import { getErrorCodeSpec } from '@lobechat/model-runtime/errors';
+import { getErrorCodeSpec } from '@lobechat/model-runtime/errors/specs';
 import type { ILobeAgentRuntimeErrorType } from '@lobechat/model-runtime/types/error';
 import type { ErrorResponse, ErrorType } from '@lobechat/types';
 import { ChatErrorType } from '@lobechat/types';
@@ -25,13 +25,6 @@ const getStatus = (errorType: ILobeAgentRuntimeErrorType | ErrorType) => {
   switch (errorType) {
     case ChatErrorType.NoOpenAIAPIKey: {
       return 401;
-    }
-
-    case ChatErrorType.SubscriptionPlanLimit:
-    case ChatErrorType.WorkspaceFrozenByAdmin:
-    case ChatErrorType.WorkspaceFrozenByRiskControl:
-    case ChatErrorType.WorkspaceSubscriptionInactive: {
-      return 403;
     }
 
     case ChatErrorType.SystemTimeNotMatchError: {

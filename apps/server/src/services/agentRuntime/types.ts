@@ -1,21 +1,35 @@
-import { type AgentRuntimeContext, type AgentState } from '@lobechat/agent-runtime';
+import {
+  type AgentRunLlmExecutor,
+  type AgentRuntimeContext,
+  type AgentRunToolChoice,
+  type AgentState,
+} from '@lobechat/agent-runtime';
 import type {
   AgentGroupConfig,
   BotPlatformContext,
   LobeToolManifest,
   OperationSkillSet,
+  ProjectInstructionFile,
   ToolExecutor,
   ToolSource,
 } from '@lobechat/context-engine';
 import type {
+  AgentRunInitRequest,
   AgentShareVisitorContext,
   ChatTopicBotContext,
+  EvalConnectorSnapshots,
+  EvalMemoryReference,
   EvalToolForwardingConfig,
   ExpertiseContextSnapshot,
+  FrozenCredentialFacts,
+  LobeAgentChatConfig,
+  RuntimeAdditionalContextFragment,
+  UIChatMessage,
   UserInterventionConfig,
 } from '@lobechat/types';
 import type { SearchDecision } from 'model-bank';
 
+import type { MessageRowCache } from '@/database/models/message';
 import type { ExecutionPlan } from '@/helpers/executionTarget';
 import type {
   EvalContext,
@@ -23,6 +37,7 @@ import type {
 } from '@/server/modules/Mecha/ContextEngineering/types';
 import type { AgentSignalOperationMarker } from '@/server/services/agentSignal/operationMarker';
 import type { DeviceAccessReason } from '@/server/services/aiAgent/deviceAccessPolicy';
+import type { WebhookRouteGrant } from '@/server/services/inboundWebhook/routeGrant';
 
 import { type AgentHook } from './hooks/types';
 
@@ -31,8 +46,12 @@ import { type AgentHook } from './hooks/types';
 export interface OperationToolSet {
   /** Tool IDs that may be restored from historical explicit activations for this run. */
   activatableToolIds?: string[];
+  /** Full manifests of tools this run starts narrowed; see the context-engine `OperationToolSet`. */
+  deferredManifestMap?: Record<string, LobeToolManifest>;
   enabledToolIds?: string[];
   executorMap?: Record<string, ToolExecutor>;
+  /** Tools the run granted itself; see the context-engine `OperationToolSet`. */
+  grantedToolIds?: string[];
   manifestMap: Record<string, LobeToolManifest>;
   sourceMap?: Record<string, ToolSource>;
   tools?: any[];
@@ -64,7 +83,7 @@ export interface StepPresentationData {
   /** true = next step is LLM thinking; false = next step is tool execution */
   thinking: boolean;
   /** Tools the LLM decided to call (undefined if no tool calls) */
-  toolsCalling?: Array<{ apiName: string; arguments?: string; identifier: string }>;
+  toolsCalling?: Array<{ apiName: string; arguments?: string; id?: string; identifier: string }>;
   /** Results from tool execution (only for call_tool steps) */
   toolsResult?: Array<{
     apiName: string;
@@ -127,10 +146,30 @@ export type StepCompletionReason =
   | 'interrupted'
   | 'max_steps'
   | 'cost_limit'
+  | 'tool_call_repeat_limit'
+  | 'tool_name_unresolved'
   | 'waiting_for_human'
-  | 'waiting_for_async_tool';
+  | 'waiting_for_async_tool'
+  | 'waiting_for_client';
 
 // ==================== Execution Params ====================
+
+/**
+ * The protocol v2 message patch of a step that continues inline, left
+ * unpublished so the next step's entry read can be its "after" side. Lives
+ * only in the invocation's memory; whoever ends up holding it must publish it
+ * before the client hears of the next step.
+ */
+export interface DeferredMessagePatch {
+  /** The step's entry read: the patch's "before" side. */
+  before: UIChatMessage[];
+  /** Conversation the step read; see `stepMessagesScopeKey`. */
+  scopeKey: string;
+  /** State the step ended with, to read the "after" side when no entry read takes over. */
+  state: AgentState;
+  /** Step the patch belongs to. */
+  stepIndex: number;
+}
 
 export interface AgentExecutionParams {
   approvedToolCall?: any;
@@ -140,7 +179,18 @@ export interface AgentExecutionParams {
    * (treated as attempt 1) on the first re-check armed by a completion bridge.
    */
   asyncToolVerifyAttempt?: number;
+  /**
+   * Expiry check of a `waiting_for_client` park, carrying the park's
+   * `parkedAt`. Scheduled when the run parks; ends the run with an actionable
+   * error if it is still parked on that same wait. Runs without the step lock.
+   */
+  clientLlmWaitExpired?: string;
   context?: AgentRuntimeContext;
+  /**
+   * The previous inline step's message patch. This step publishes it from its
+   * own entry read, before `step_start`. Set only by the inline step loop.
+   */
+  deferredMessagePatch?: DeferredMessagePatch;
   externalRetryCount?: number;
   /**
    * Finish (rather than resume) a `waiting_for_async_tool` supervisor op after
@@ -160,13 +210,32 @@ export interface AgentExecutionParams {
   groupMemberTimeout?: GroupMemberTimeoutParams;
   humanInput?: any;
   /**
+   * Run the next step in this same invocation instead of publishing it to the
+   * queue. When set and the operation wants to continue, `executeStep` returns
+   * a `continuation` and leaves `nextStepScheduled` false — the caller decides
+   * whether to loop or hand the continuation back to the queue.
+   */
+  inlineContinuation?: boolean;
+  /**
    * 1-based attempt number carried by a re-delivery that a previous attempt
    * re-queued after losing the operation lock. Lets the bounded backoff stop
    * after a fixed number of tries instead of re-queueing forever. Absent
    * (treated as attempt 0) on the original delivery.
    */
   lockRetryAttempt?: number;
+  /**
+   * Message bodies kept between the steps of one invocation, so a step downloads
+   * only what the previous one changed. Passed by the inline step loop, which
+   * owns it.
+   */
+  messageRowCache?: MessageRowCache;
   operationId: string;
+  /**
+   * This invocation ran the previous step and still holds the operation lock
+   * (`retainStepLock`), so the entry may refresh the operation lease before
+   * claiming: a refreshed lease also proves the durable row is still running.
+   */
+  ownsStepLock?: boolean;
   /**
    * Whether a rejection should resume execution by treating the rejected tool
    * content as user input (maps to client `rejectAndContinueToolCalling`).
@@ -180,7 +249,32 @@ export interface AgentExecutionParams {
    * via `tryResumeParentFromAsyncTool`.
    */
   resumeAsyncTool?: boolean;
+  /**
+   * Continue a run parked in `waiting_for_client`: replay the parked LLM call
+   * now that a client asked to run it. Scheduled by `resumeFromClientLlmWait`.
+   */
+  resumeClientLlm?: boolean;
+  /**
+   * Keep the operation lock held after this step returns. Used by the inline
+   * step loop so the lock spans the whole invocation rather than being dropped
+   * and re-claimed at every boundary — the caller becomes responsible for
+   * releasing it via `releaseOperationLock`.
+   */
+  retainStepLock?: boolean;
   stepIndex: number;
+  /**
+   * Reuse an existing lock owner instead of minting one per step. The inline
+   * step loop passes a single owner for the whole invocation so every iteration
+   * re-enters the same lock.
+   */
+  stepLockOwner?: string;
+  /**
+   * Watchdog payload that enforces a `callSubAgent` child's `timeout`: when the
+   * child has not reached a terminal state by its deadline, interrupt it and
+   * bridge a `timeout` result to the parent. Scheduled by
+   * `scheduleSubAgentTimeout` once the child op is started.
+   */
+  subAgentTimeout?: SubAgentTimeoutParams;
   /** ID of the pending tool message targeted by the intervention. */
   toolMessageId?: string;
   /**
@@ -197,7 +291,36 @@ export interface AgentExecutionParams {
   verifyAsyncToolBarrier?: boolean;
 }
 
+/**
+ * A next step that was computed but deliberately not published, because the
+ * caller asked for `inlineContinuation`. Carries everything `scheduleMessage`
+ * needs so the caller can still hand it to the queue when it runs out of
+ * invocation budget.
+ */
+export interface AgentStepContinuation {
+  context: AgentRuntimeContext;
+  delay: number;
+  operationId: string;
+  priority: 'high' | 'low' | 'normal';
+  retries?: number;
+  retryDelay?: string;
+  stepIndex: number;
+}
+
 export interface AgentExecutionResult {
+  /**
+   * Present only when `inlineContinuation` was requested and the operation has
+   * a next step ready to run now. Absent for every terminal outcome and for
+   * every park (waiting_for_human, pending approval, async-tool wait), so an
+   * inline loop can simply stop when it is missing.
+   */
+  continuation?: AgentStepContinuation;
+  /**
+   * This step's unpublished message patch, present only alongside
+   * `continuation`. The inline loop passes it to the next step, or to
+   * `scheduleContinuation` when it hands the step back to the queue.
+   */
+  deferredMessagePatch?: DeferredMessagePatch;
   /**
    * When true, the step was already being executed by another instance (lock conflict).
    * Stale duplicates are handled before returning this; callers should keep
@@ -222,6 +345,12 @@ export interface AgentExecutionResult {
  * `AgentRuntimeService.completeSubAgentBridge`.
  */
 export interface SubAgentBridgeParams {
+  /**
+   * Failure reason known to the caller but absent from the child's stored
+   * state — set when the watchdog abandoned the child, whose coordinator state
+   * was never marked errored.
+   */
+  errorMessage?: string;
   /** Child op's final state — passed in local mode; loaded from the coordinator otherwise. */
   finalState?: AgentState;
   /** Child (sub-agent) operation ID. */
@@ -255,6 +384,8 @@ export interface GroupActionMemberBridgeParams {
    * collapse the anchor onto the group tool call itself).
    */
   anchorMessageId: string;
+  /** Member deadline (epoch ms), carried for approval continuations. */
+  deadlineAt?: number;
   /** Total members forked under this group tool call — the K=N barrier target. */
   expectedMembers: number;
   /** Child member op's final state — passed in local mode; loaded otherwise. */
@@ -292,6 +423,23 @@ export interface GroupMemberTimeoutParams {
 }
 
 /**
+ * Watchdog payload that enforces a `callSubAgent` child's deadline. Carries the
+ * same ids as the child's `sub-agent-bridge` hook, so a fired watchdog can
+ * report the timeout through `completeSubAgentBridge` exactly as the child's
+ * own completion would.
+ */
+export interface SubAgentTimeoutParams {
+  /** The child (sub-agent) operation whose deadline this enforces. */
+  operationId: string;
+  parentOperationId: string;
+  threadId: string;
+  /** The timeout the child ran under, in ms — named in the parent's result. */
+  timeoutMs: number;
+  /** The parent's placeholder tool message the bridge backfills. */
+  toolMessageId: string;
+}
+
+/**
  * Params handed to the {@link AgentRuntimeDelegate.execGroupMember} callback —
  * fork one group member (in-group or isolated) under a group-management tool
  * call, installing the group-action member completion bridge.
@@ -301,6 +449,11 @@ export interface ExecGroupMemberParams {
   agentId: string;
   /** Per-member anchor message id the bridge backfills. */
   anchorMessageId: string;
+  /**
+   * The IM sender of the supervisor run (bot-started runs only). Members work
+   * for the same person, so they resolve device access the same way.
+   */
+  botContext?: ChatTopicBotContext;
   /** Disable tools for this member (broadcast — voice opinions only). */
   disableTools?: boolean;
   /** K=N barrier target stored on the group tool message. */
@@ -329,6 +482,13 @@ export interface ExecGroupMemberParams {
   timeout?: number;
   /** Group topic id. */
   topicId: string;
+  /**
+   * The supervisor run's approval policy. Members answer to the same mode the
+   * user picked for the turn, so a `humanIntervention: 'required'` tool still
+   * asks for approval when a member calls it. Falls back to headless only when
+   * the supervisor carries none.
+   */
+  userInterventionConfig?: UserInterventionConfig;
 }
 
 export interface ExecGroupMemberResult {
@@ -342,6 +502,28 @@ export interface ExecGroupMemberResult {
 }
 
 export interface OperationCreationParams {
+  acceptsArtboardWorks?: boolean;
+  /**
+   * The client starting this run renders `file` Works (declared via
+   * `aiAgent.execAgent`'s `streamFeatures`). Stored on
+   * `state.host.acceptsFileWorks`; a group member run streaming on its
+   * supervisor's channel inherits the supervisor's when it declares none.
+   */
+  acceptsFileWorks?: boolean;
+  /**
+   * The client starting this run renders structured recovery cards for failed
+   * image-generation tool results (`image_tool_error_card` stream feature).
+   * Stored on `state.host.acceptsImageToolErrorCard`; a group member run
+   * inherits its supervisor's declaration when it declares none.
+   */
+  acceptsImageToolErrorCard?: boolean;
+  /**
+   * The client starting this run handles `member_runtime_end` (declared via
+   * `aiAgent.execAgent`'s `streamFeatures`). Persisted on the op's metadata so
+   * the Gateway stream notifier renames the group member terminals it mirrors
+   * onto this op's channel only for a client that recognizes the new event.
+   */
+  acceptsMemberRuntimeEnd?: boolean;
   activeDeviceId?: string;
   /**
    * Principal pool the routed `activeDeviceId` lives in. `personal` when a
@@ -350,17 +532,19 @@ export interface OperationCreationParams {
    * personal `(userId, deviceId)` pool instead of the `workspace:<id>` pool.
    */
   activeDeviceScope?: 'personal' | 'workspace';
+  /** Caller-attached context rendered into every step; see `AgentState.additionalContexts`. */
+  additionalContexts?: RuntimeAdditionalContextFragment[];
   agentConfig?: any;
   /**
    * Multi-agent group (or bot-conversation fallback) context, resolved once at
-   * op creation and forwarded into `state.metadata.agentGroup`. The per-step
+   * op creation and forwarded into `state.world.group`. The per-step
    * context engine reads it back to inject the participant roster (with real
    * `agt_*` IDs) — no per-step DB lookup, mirroring `botContext`.
    */
   agentGroup?: AgentGroupConfig;
   /**
    * Shared-agent visitor marker. Persisted to
-   * `state.metadata.agentShareVisitor` so every later step can re-derive the
+   * `state.principal.actor.shareVisitor` so every later step can re-derive the
    * share's restrictions without re-reading the share, and so
    * `AgentRuntimeService.executeStep` can re-prove the run's authorization at
    * each step boundary.
@@ -370,35 +554,44 @@ export interface OperationCreationParams {
     agentId?: string;
     /**
      * Run-scoped Agent Signal marker. Stamped at dispatch for background
-     * self-iteration / memory runs; lands in `state.metadata.agentSignal` and is
+     * self-iteration / memory runs; lands in `state.origin.signal` and is
      * read on the completion path to project receipts.
      */
     agentSignal?: AgentSignalOperationMarker;
+    apiKeyId?: string;
+    /** OAuth client whose token started the run; server-derived, never client input. */
+    oauthClientId?: string;
+    /** Assistant row the run streams into, stored on `state.origin.assistantMessageId`. */
+    assistantMessageId?: string;
     /**
-     * Client IP of the originating request. Spread onto `state.metadata.clientIp`
+     * Client IP of the originating request. Spread onto `state.principal.audit.clientIp`
      * so downstream LLM-call metadata can carry it for auditing and spend
      * attribution.
      */
     clientIp?: string;
     defaultTaskAssigneeAgentId?: string;
     documentId?: string | null;
+    editingAgentId?: string;
+    editingGroupId?: string;
     groupId?: string | null;
     isSubAgent?: boolean;
     /**
-     * Group orchestration role, spread onto `state.metadata.orchestrationRole`.
+     * Group orchestration role, stored on `state.origin.lineage.orchestrationRole`.
      * Lets the inactivity-watchdog abandon path tell an isolated group member
      * (`'member'`, resumed via the group K=N bridge) apart from a genuine
      * callSubAgent child (which shares `isSubAgent: true`).
      */
     orchestrationRole?: 'supervisor' | 'member';
+    /** Project the run belongs to, stored on `state.origin.projectId`. */
+    projectId?: string;
     scope?: string | null;
     /** Conversation/session locator used to rebuild an authenticated Review route. */
     sessionId?: string;
     /** Source user message ID used for same-turn Agent Signal procedure suppression. */
     sourceMessageId?: string;
     /**
-     * Live-progress anchor for a `callSubAgent` child, spread onto
-     * `state.metadata.subAgentProgress`.
+     * Live-progress anchor for a `callSubAgent` child, stored on
+     * `state.origin.lineage.progressAnchor`.
      *
      * The child runs on its own operationId, but the client only ever subscribes
      * to the PARENT's gateway channel — which stays open across the sub-agent run
@@ -415,29 +608,48 @@ export interface OperationCreationParams {
     trigger?: string;
     /**
      * User agent of the originating request. Spread onto
-     * `state.metadata.userAgent` so downstream LLM-call metadata can carry it for
+     * `state.principal.audit.userAgent` so downstream LLM-call metadata can carry it for
      * auditing and spend attribution.
      */
     userAgent?: string;
   };
+  /** Library skills the agent set to `auto`, kept on `state.world` for the skill pool. */
+  autoSkillIds?: string[];
   autoStart?: boolean;
   /**
    * Sender/owner identity for bot-originated runs. Forwarded into
-   * `state.metadata.botContext` so device-tool dispatch can audit who
+   * `state.principal.actor.bot` so device-tool dispatch can audit who
    * triggered the call. `undefined` for first-party (web/desktop) callers.
    */
   botContext?: ChatTopicBotContext;
   /** Bot platform context for injecting platform capabilities (e.g. markdown support) */
   botPlatformContext?: BotPlatformContext;
   /**
+   * Wire protocol the client that started this run speaks; `2` lets the run
+   * deliver message revisions instead of whole `uiMessages` snapshots. Absent ⇒ 1.
+   */
+  clientProtocol?: 1 | 2;
+  /**
+   * Borrowed-connector attribution, resolved once during tool discovery. Run
+   * context for the context engine to inject — see `expertise`.
+   */
+  connectorOwnershipNote?: string;
+  /**
+   * The parked operation this one carries on after a person approved, rejected
+   * or answered. Only links the two as one run for measuring its time.
+   */
+  continuesOperationId?: string;
+  /**
    * Device-access policy decision computed once per turn by
-   * `resolveDeviceAccessPolicy`. Forwarded into `state.metadata.deviceAccessPolicy`
+   * `resolveDeviceAccessPolicy`. Forwarded into `state.principal.policy.deviceAccess`
    * so the dispatch site can include `reason` in the audit entry without
    * re-deriving it.
    */
   deviceAccessPolicy?: { canUseDevice: boolean; reason: DeviceAccessReason };
   /** Device system info for placeholder variable replacement in Local System systemRole */
   deviceSystemInfo?: Record<string, string>;
+  /** Tri-state disabled plugin identifiers, kept on `state.world` for the context rules. */
+  disabledPluginIds?: string[];
   /** Discord context for injecting channel/guild info into agent system message */
   discordContext?: any;
   /** Whether ContextEngine may inject the operation expertise snapshot. */
@@ -448,7 +660,7 @@ export interface OperationCreationParams {
   evalRuntime?: EvalRuntimeContext;
   /**
    * Resolved execution plan for the run (see `resolveExecutionPlan`).
-   * Forwarded into `state.metadata.executionPlan` so step-level layers (the
+   * Forwarded into `state.plan.execution` so step-level layers (the
    * `call_llm` device-tool injection) consume the plan instead of re-deriving
    * device capability from raw config.
    */
@@ -460,7 +672,11 @@ export interface OperationCreationParams {
    * Registered once, auto-adapt to local (in-memory) or production (webhook) mode
    */
   hooks?: AgentHook[];
+  /** Opt into runtime state snapshots on step_complete events. Defaults to false. */
+  includeFinalState?: boolean;
   initialContext: AgentRuntimeContext;
+  /** Initial LLM-call count offset for resumed operations (accumulated from previous runs) */
+  initialLlmCalls?: number;
   initialMessages?: any[];
   /** Initial step count offset for resumed operations (accumulated from previous runs) */
   initialStepCount?: number;
@@ -475,10 +691,23 @@ export interface OperationCreationParams {
     sourceOperationId: string;
     sourceToolMessageIds: string[];
   };
+  /** Owner-scoped execution without owner context or any share grant. */
+  isolatedVisitorUserId?: string;
+  /**
+   * The client that started this run can execute relayed LLM attempts
+   * (`llm_execute`). Stored on `state.host.llmExecutor`; a sub-agent run
+   * inherits its parent's when it declares none, relaying on the parent's
+   * channel (`channelOperationId`).
+   */
+  llmExecutor?: AgentRunLlmExecutor;
   maxSteps?: number;
   modelRuntimeConfig?: any;
   /** Marks the source claim non-rollbackable once deterministic runtime state is durable. */
   onInterventionPrepared?: () => void;
+  /** Prepare dependent records after persistence and before execution dispatch. */
+  onOperationCreated?: (operationId: string) => Promise<void>;
+  /** Credentials frozen for the run; see {@link FrozenCredentialFacts}. */
+  operationCredentials?: FrozenCredentialFacts;
   operationId: string;
   /** Operation-level skill set for SkillResolver */
   operationSkillSet?: OperationSkillSet;
@@ -489,10 +718,29 @@ export interface OperationCreationParams {
    * sub-tree back to its root.
    */
   parentOperationId?: string;
+  /**
+   * Create the operation without its init: the step-0 worker runs it from this
+   * request. The init's own fields (`toolSet`, `initialMessages`, …) are then
+   * ignored and `initialContext` is only the placeholder step 0 is queued with.
+   */
+  pendingInitRequest?: AgentRunInitRequest;
+  /**
+   * A project's root instruction files, collected once during operation prep.
+   * Run context for the context engine to inject — see `expertise`.
+   */
+  projectInstructions?: ProjectInstructionFile[];
   queueRetries?: number;
   queueRetryDelay?: string;
+  /**
+   * `operationId` names an idle row a durable dispatcher reserved for this exact run. Start
+   * must initialize that reservation or fail; it never inserts a fresh row.
+   */
+  reservedOperation?: boolean;
+  runtimePrompt?: 'none';
   /** Search route resolved once before the operation starts. */
   searchDecision?: SearchDecision;
+  /** Unnormalized stored `chatConfig` for shared-agent auto-grant resolution. */
+  shareGrantChatConfig?: LobeAgentChatConfig;
   /** Abort startup before the first step is scheduled */
   signal?: AbortSignal;
   /**
@@ -500,6 +748,9 @@ export interface OperationCreationParams {
    * Defaults to true. Set to false for non-streaming scenarios (e.g., bot integrations).
    */
   stream?: boolean;
+  /** Wall-clock budget in ms, stored as `state.timeLimit` with its deadline. */
+  timeLimitMs?: number;
+  toolChoice?: AgentRunToolChoice;
   toolSet: OperationToolSet;
   userId?: string;
   /**
@@ -512,10 +763,11 @@ export interface OperationCreationParams {
   userMemory?: ServerUserMemoryConfig;
   /** User's timezone from settings (e.g. 'Asia/Shanghai') */
   userTimezone?: string;
+  webhookRouteGrant?: WebhookRouteGrant;
   /**
    * Workspace ID propagated down from the originating chat/task router so
    * tool executions (createBrief / pinTask / etc.) ownership-filter to the
-   * caller's workspace. Stored on `state.metadata.workspaceId`.
+   * caller's workspace. Stored on `state.origin.workspaceId`.
    */
   workspaceId?: string;
 }
@@ -590,6 +842,24 @@ export interface StartExecutionResult {
   success: boolean;
 }
 export interface EvalRuntimeContext {
+  /**
+   * The only tool identifiers an attempt may see or call: what the case
+   * declares (its connectors, mocked services and forwarded tools) plus the
+   * runtime's own infrastructure tools. Absent when the case does not declare
+   * an environment of its own (an Evaluation Lab run on a real Agent keeps the
+   * Agent's tools). Enforced twice: the operation's tool set is pruned to it
+   * before the first step, and a `beforeToolCall` hook refuses anything else.
+   */
+  allowedTools?: string[];
+  /**
+   * The eval attempt this run serves: one case run, or one pass@k thread of
+   * it, including the sub-agents it forks. Mocks key their session on it.
+   */
+  attemptId?: string;
   caseId?: string;
+  /** Exact connection references plus target/tool fingerprints; no credentials. */
+  connectorSnapshots?: EvalConnectorSnapshots;
+  /** Server-created isolated Memory scope of this trial; never taken from user input. */
+  memory?: EvalMemoryReference;
   toolForwarding?: EvalToolForwardingConfig;
 }

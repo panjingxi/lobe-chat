@@ -27,6 +27,9 @@ const mapToResourceItem = (item: FileListItem): ResourceItem => {
 
     createdAt: item.createdAt,
 
+    // Only the lists report who made a row; `null` would claim that nobody did.
+    creatorAgent: item.creatorAgent,
+
     editorData: item.editorData,
 
     embeddingError: item.embeddingError,
@@ -41,12 +44,18 @@ const mapToResourceItem = (item: FileListItem): ResourceItem => {
 
     finishEmbedding: item.finishEmbedding,
 
+    hasChildren: item.hasChildren,
+
     id: item.id,
+
+    knowledgeBaseIds: item.knowledgeBaseIds,
 
     // Metadata
     metadata: item.metadata || undefined,
 
     name: item.name,
+
+    refType: item.refType,
 
     parentId: item.parentId,
 
@@ -58,7 +67,7 @@ const mapToResourceItem = (item: FileListItem): ResourceItem => {
 
     updatedAt: item.updatedAt,
 
-    uploader: item.uploader ?? null,
+    uploader: item.uploader,
 
     // File-specific fields
     url: item.url,
@@ -172,11 +181,15 @@ export class ResourceService {
    */
   async createResource(params: CreateResourceParams): Promise<ResourceItem> {
     if (params.sourceType === 'file') {
-      // Create file
+      // `file.createFile` refuses a record without the content hash.
+      if (!params.hash) throw new Error('Creating a file resource requires its content hash');
+
       const result = await fileService.createFile(
         {
           fileType: params.fileType,
+          hash: params.hash,
           name: params.name,
+          ref: { type: 'library' },
           parentId: params.parentId,
           size: params.size,
           url: params.url,
@@ -302,10 +315,34 @@ export class ResourceService {
   }
 
   /**
-   * Move a resource to a different parent folder
+   * Move a resource to a different parent folder.
+   *
+   * With the caller's copy of the row (`known`), the move is a single request:
+   * the row already tells us whether it is a file or a document, and a move
+   * changes nothing else, so the result is composed locally instead of being
+   * fetched back. `updateResource`'s look-up → update → re-fetch chain is three
+   * round-trips, and the explorer's "moved" toast waits on this promise.
    */
-  async moveResource(id: string, parentId: string | null): Promise<ResourceItem> {
-    return this.updateResource(id, { parentId });
+  async moveResource(
+    id: string,
+    parentId: string | null,
+    known?: ResourceItem,
+  ): Promise<ResourceItem> {
+    if (!known) return this.updateResource(id, { parentId });
+
+    // Route by id, not by `sourceType`: a file that backs a derived page is
+    // listed with `sourceType: 'file'` but addressed by the page's `docs_` id
+    // (see the knowledge repository's `COALESCE(d.id, f.id)`), and only the
+    // document endpoint knows that id — the same rule `getKnowledgeItem` uses.
+    if (id.startsWith('docs_')) {
+      await documentService.updateDocument({ id, parentId });
+    } else {
+      await fileService.updateFile(id, { parentId });
+    }
+
+    const { _optimistic, ...rest } = known;
+    void _optimistic;
+    return { ...rest, parentId, updatedAt: new Date() };
   }
 }
 

@@ -1,7 +1,6 @@
-import { ChatErrorType } from '@lobechat/types';
 import { describe, expect, it } from 'vitest';
 
-import { humanizeHeteroDispatchError, resolveHeteroDispatchErrorType } from './heteroErrors';
+import { humanizeHeteroDispatchError } from './heteroErrors';
 
 describe('humanizeHeteroDispatchError', () => {
   it('replaces a bare gateway code with a sentence the user can act on', () => {
@@ -33,22 +32,44 @@ describe('humanizeHeteroDispatchError', () => {
   });
 });
 
-describe('resolveHeteroDispatchErrorType', () => {
-  it('routes every unreachable-device flavour to the localized device error', () => {
-    for (const raw of [
-      'DEVICE_OFFLINE',
-      'DEVICE_CHANNEL_UNAVAILABLE (HTTP 503)',
-      'DEVICE_NOT_FOUND (HTTP 404)',
-      'GATEWAY_NOT_CONFIGURED',
-    ]) {
-      expect(resolveHeteroDispatchErrorType(raw)).toBe(ChatErrorType.DeviceGatewayNotConfigured);
-    }
+describe('JSON device-gateway dispatch errors', () => {
+  it.each(['DEVICE_NOT_FOUND', 'DEVICE_OFFLINE', 'DEVICE_CHANNEL_UNAVAILABLE'])(
+    'explains %s',
+    (code) => {
+      const raw = JSON.stringify({ error: code, success: false });
+
+      expect(humanizeHeteroDispatchError(raw)).toBe(humanizeHeteroDispatchError(code));
+    },
+  );
+
+  it('explains the gateway TIMEOUT body as a device response timeout', () => {
+    // A 504 run dispatch answers this body; it used to become the headline verbatim.
+    const raw = '{"error":"TIMEOUT","success":false}';
+
+    expect(humanizeHeteroDispatchError(raw)).toBe(
+      humanizeHeteroDispatchError('DEVICE_RESPONSE_TIMEOUT'),
+    );
+    expect(humanizeHeteroDispatchError(raw)).toContain('offline or asleep');
   });
 
-  it('keeps the generic runtime error for anything else', () => {
-    expect(resolveHeteroDispatchErrorType('spawn failed')).toBe(
-      ChatErrorType.ServerAgentRuntimeError,
+  it.each([
+    '{"error":"UNKNOWN_DEVICE_ERROR","success":false}',
+    '{"error":{"code":"DEVICE_NOT_FOUND"}}',
+    '{"error":null}',
+    '{"error":42}',
+    '{"success":false}',
+    '{"error":"DEVICE_NOT_FOUND"',
+    'null',
+    '[]',
+  ])('preserves unrecognized or malformed responses: %s', (raw) => {
+    expect(humanizeHeteroDispatchError(raw)).toBe(raw);
+  });
+
+  it('shows the reason a device gave for refusing a run', () => {
+    const raw = 'DEVICE_REJECTED: This device is signed in to a@x.com, not b@x.com.';
+
+    expect(humanizeHeteroDispatchError(raw)).toBe(
+      'This device is signed in to a@x.com, not b@x.com.',
     );
-    expect(resolveHeteroDispatchErrorType()).toBe(ChatErrorType.ServerAgentRuntimeError);
   });
 });

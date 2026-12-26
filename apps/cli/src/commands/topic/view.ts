@@ -2,8 +2,10 @@ import type { Command } from 'commander';
 import pc from 'picocolors';
 
 import { getTrpcClient } from '../../api/client';
+import { resolveWorkspaceRef } from '../../api/workspaceRef';
 import { timeAgo } from '../../utils/format';
 import { log } from '../../utils/logger';
+import { readTopicTranscript } from './readTranscript';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
@@ -16,7 +18,9 @@ interface TopicViewOptions {
   json?: boolean;
   limit?: string;
   messages?: boolean;
+  textOnly?: boolean;
   to?: string;
+  workspace?: string;
 }
 
 interface PersistedToolPayload {
@@ -221,6 +225,18 @@ const renderTopicHeader = (topic: TopicDetail) => {
   console.log('');
 };
 
+const TEXT_ROLES = new Set(['assistant', 'user']);
+
+/**
+ * What a reader needs to follow the conversation: what the user said and what the assistant
+ * answered. Tool results, tool-call payloads and empty assistant turns (tool calls only) are
+ * dropped, so a long agent topic reads in one page instead of hundreds of KB of tool output.
+ */
+const toTextOnly = (messages: TranscriptMessage[]): TranscriptMessage[] =>
+  messages
+    .filter((message) => TEXT_ROLES.has(message.role) && Boolean(message.content?.trim()))
+    .map((message) => ({ ...message, tools: null }));
+
 const renderMessage = (message: TranscriptMessage) => {
   const role = formatSingleLine(message.role || 'unknown', 32) || 'unknown';
   const thread = message.threadId
@@ -266,24 +282,34 @@ export function registerTopicViewCommand(topic: Command) {
     .option('--from <n>', 'Show messages starting from this index (1-based)', '1')
     .option('--to <n>', 'Show messages up to this index (inclusive)')
     .option('--no-messages', 'Skip messages, show topic metadata only')
+    .option(
+      '--text-only',
+      'Only user and assistant text: drop tool results, tool calls and empty assistant turns (--from/--to still count every message)',
+    )
     .option('--json', 'Output JSON')
+    .option(
+      '--workspace <id|slug>',
+      "Read the topic from this workspace (overrides LOBEHUB_WORKSPACE_ID and 'workspace use')",
+    )
     .action(async (id: string, options: TopicViewOptions) => {
       const includeMessages = options.messages !== false;
       const pagination = includeMessages
         ? resolvePagination(options)
         : { from: 1, limit: DEFAULT_LIMIT, offset: 0 };
-      const client = await getTrpcClient();
-      const result = await client.topic.getTopicTranscript.query({
-        includeMessages,
-        limit: pagination.limit,
-        offset: pagination.offset,
-        topicId: id,
-      });
+      const workspace = await resolveWorkspaceRef(options.workspace);
+      const client = await getTrpcClient(workspace);
+      const result = await readTopicTranscript(
+        client,
+        { includeMessages, limit: pagination.limit, offset: pagination.offset, topicId: id },
+        workspace,
+      );
 
-      const messages = result.items as TranscriptMessage[];
+      const pageMessages = result.items as TranscriptMessage[];
+      const messages = options.textOnly ? toTextOnly(pageMessages) : pageMessages;
       const topicDetail = result.topic as TopicDetail;
       const total = result.total ?? 0;
-      const displayedTo = messages.length > 0 ? pagination.from + messages.length - 1 : null;
+      const displayedTo =
+        pageMessages.length > 0 ? pagination.from + pageMessages.length - 1 : null;
 
       if (options.json) {
         console.log(
@@ -294,6 +320,7 @@ export function registerTopicViewCommand(topic: Command) {
                 ? {
                     from: pagination.from,
                     limit: pagination.limit,
+                    ...(options.textOnly && { textMessages: messages.length }),
                     to: displayedTo,
                     total,
                   }
@@ -314,7 +341,7 @@ export function registerTopicViewCommand(topic: Command) {
         return;
       }
 
-      if (messages.length === 0) {
+      if (pageMessages.length === 0) {
         console.log(
           pc.dim(
             total === 0
@@ -326,12 +353,16 @@ export function registerTopicViewCommand(topic: Command) {
       }
 
       for (const message of messages) renderMessage(message);
+      if (messages.length === 0) console.log(pc.dim('  (no user or assistant text in this range)'));
 
       console.log('');
       const next =
         displayedTo !== null && displayedTo < total
           ? ` Next: --from ${displayedTo + 1} -L ${pagination.limit}`
           : '';
-      console.log(pc.dim(`  Showing ${pagination.from}–${displayedTo} of ${total}.${next}`));
+      const textCount = options.textOnly ? ` (${messages.length} with text)` : '';
+      console.log(
+        pc.dim(`  Showing ${pagination.from}–${displayedTo} of ${total}${textCount}.${next}`),
+      );
     });
 }

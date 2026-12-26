@@ -8,6 +8,7 @@ import {
   createLocalFileScopeKey,
   createSandboxLocalFileScopeKey,
   getLocalFileTabId,
+  isRemoteLocalFile,
 } from './helpers';
 import { type OpenLocalFileEntry, type PortalFile, type PortalViewData } from './initialState';
 import { PortalViewType } from './initialState';
@@ -68,10 +69,25 @@ const getViewData = <T extends PortalViewType>(
   return null;
 };
 
+const getStackViewData = <T extends PortalViewType>(
+  s: ChatStoreState,
+  type: T,
+): Extract<PortalViewData, { type: T }> | null => {
+  const view = s.portalStack.findLast((item) => item.type === type);
+  return (view as Extract<PortalViewData, { type: T }> | undefined) ?? null;
+};
+
 const agentDetailId = (s: ChatStoreState): string | undefined => {
   const view = getViewData(s, PortalViewType.AgentDetail);
   return view?.agentId;
 };
+
+const artboardId = (s: ChatStoreState): string | undefined =>
+  getViewData(s, PortalViewType.Artboard)?.artboardId;
+
+const memoryDetailView = (s: ChatStoreState) => getViewData(s, PortalViewType.MemoryDetail);
+
+const skillDetailView = (s: ChatStoreState) => getViewData(s, PortalViewType.SkillDetail);
 
 // Artifact selectors
 const currentArtifact = (s: ChatStoreState): PortalArtifact | undefined => {
@@ -151,6 +167,10 @@ const currentFile = (s: ChatStoreState): PortalFile | undefined => {
 
 const previewFileId = (s: ChatStoreState) => currentFile(s)?.fileId;
 const chunkText = (s: ChatStoreState) => currentFile(s)?.chunkText;
+const previewFileName = (s: ChatStoreState) => currentFile(s)?.name;
+const previewFileSource = (s: ChatStoreState) => currentFile(s)?.source;
+const previewFileSourceTopicId = (s: ChatStoreState) =>
+  getViewData(s, PortalViewType.FilePreview)?.sourceTopicId;
 
 // Local File selectors
 const currentLocalFileScopeWorkingDirectory = (s: ChatStoreState): string | undefined =>
@@ -219,6 +239,9 @@ const currentLocalFile = (s: ChatStoreState): OpenLocalFileEntry | undefined => 
   );
 };
 
+const isCurrentLocalFileRemote = (s: ChatStoreState): boolean =>
+  isRemoteLocalFile(currentLocalFile(s));
+
 const localFilePath = (s: ChatStoreState) => currentLocalFile(s)?.filePath;
 const localFileWorkingDirectory = (s: ChatStoreState) => currentLocalFile(s)?.workingDirectory;
 
@@ -245,18 +268,29 @@ const messageDetailId = (s: ChatStoreState): string | undefined => {
 
 // Task Detail selectors
 const taskDetailId = (s: ChatStoreState): string | undefined => {
-  const view = getViewData(s, PortalViewType.TaskDetail);
+  const view = getStackViewData(s, PortalViewType.TaskDetail);
   return view?.taskId;
 };
+
+const taskDetailWorkspace = (s: ChatStoreState) =>
+  getStackViewData(s, PortalViewType.TaskDetail)?.workspace;
 
 const taskResultId = (s: ChatStoreState): string | undefined => {
-  const view = getViewData(s, PortalViewType.TaskResult);
+  const view = getStackViewData(s, PortalViewType.TaskResult);
   return view?.taskId;
 };
 
+const dashboardWidgetView = (s: ChatStoreState) => getViewData(s, PortalViewType.DashboardWidget);
+
 // Goal detail drill-down selectors
+const goalPortalId = (s: ChatStoreState): string | undefined =>
+  getViewData(s, PortalViewType.Goal)?.goalId;
 const goalNodeView = (s: ChatStoreState) => getViewData(s, PortalViewType.GoalNode);
 const goalMetricView = (s: ChatStoreState) => getViewData(s, PortalViewType.GoalMetric);
+const goalNorthStarView = (s: ChatStoreState) => getViewData(s, PortalViewType.GoalNorthStar);
+const goalReportView = (s: ChatStoreState) => getViewData(s, PortalViewType.GoalReport);
+const goalReportChapterView = (s: ChatStoreState) =>
+  getViewData(s, PortalViewType.GoalReportChapter);
 
 // Topic chat selectors — the second, side-by-side topic opened in the portal
 const portalTopicId = (s: ChatStoreState): string | undefined => {
@@ -279,6 +313,8 @@ const currentToolUI = (
   return undefined;
 };
 
+const currentToolCall = (s: ChatStoreState) => getViewData(s, PortalViewType.ToolCall);
+
 const toolMessageId = (s: ChatStoreState) => currentToolUI(s)?.messageId;
 const toolUIIdentifier = (s: ChatStoreState) => currentToolUI(s)?.identifier;
 const toolUIParams = (s: ChatStoreState) => currentToolUI(s)?.params;
@@ -290,6 +326,8 @@ const verifyReportRunId = (s: ChatStoreState) => getViewData(s, PortalViewType.V
 const acceptancePortalId = (s: ChatStoreState) =>
   getViewData(s, PortalViewType.Acceptance)?.acceptanceId;
 const acceptanceCheckPortal = (s: ChatStoreState) => getViewData(s, PortalViewType.AcceptanceCheck);
+const browserPortal = (s: ChatStoreState) => getViewData(s, PortalViewType.Browser);
+const deviceStreamPortal = (s: ChatStoreState) => getViewData(s, PortalViewType.DeviceStream);
 const isPluginUIOpen = (id: string) => (s: ChatStoreState) =>
   toolMessageId(s) === id && showPortal(s);
 
@@ -318,6 +356,8 @@ export const chatPortalSelectors = {
   // Agent detail data
   agentDetailId,
 
+  artboardId,
+
   // Artifact data
   currentArtifact,
   artifactTitle,
@@ -336,16 +376,25 @@ export const chatPortalSelectors = {
   // File preview data
   currentFile,
   previewFileId,
+  previewFileName,
+  previewFileSource,
+  previewFileSourceTopicId,
   chunkText,
 
   // Goal drill-down data
   goalMetricView,
+  goalNorthStarView,
+  dashboardWidgetView,
   goalNodeView,
+  goalPortalId,
+  goalReportChapterView,
+  goalReportView,
 
   // Local file data
   activeLocalFileId,
   activeLocalFilePath,
   currentLocalFile,
+  isCurrentLocalFileRemote,
   dirtyLocalFileContents,
   isLocalFileDirty,
   localFileBuffer,
@@ -353,11 +402,16 @@ export const chatPortalSelectors = {
   localFileWorkingDirectory,
   openLocalFiles,
 
+  // Memory detail data
+  memoryDetailView,
+  skillDetailView,
+
   // Message detail data
   messageDetailId,
 
   // Task detail data
   taskDetailId,
+  taskDetailWorkspace,
   taskResultId,
 
   // Topic chat data
@@ -368,6 +422,7 @@ export const chatPortalSelectors = {
   topicCommentThreadView,
 
   // Tool UI data
+  currentToolCall,
   currentToolUI,
   toolMessageId,
   toolUIIdentifier,
@@ -382,6 +437,10 @@ export const chatPortalSelectors = {
   // Acceptance data
   acceptanceCheckPortal,
   acceptancePortalId,
+
+  // Browser data
+  browserPortal,
+  deviceStreamPortal,
 };
 
 export * from './selectors/thread';

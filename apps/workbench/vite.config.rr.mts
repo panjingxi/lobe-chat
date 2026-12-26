@@ -2,7 +2,6 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { cloudflare } from '@cloudflare/vite-plugin';
-import { lobeStaticCssPlugin } from '@lobehub/ui/static-css/vite';
 import { reactRouter } from '@react-router/dev/vite';
 import { defineConfig, type Plugin } from 'vite';
 
@@ -10,11 +9,14 @@ import { lobeIconImports } from '../../plugins/vite/lobeIconImports';
 import { viteMarkdownImport } from '../../plugins/vite/markdownImport';
 import { viteNodeModuleStub } from '../../plugins/vite/nodeModuleStub';
 import { vitePlatformResolve } from '../../plugins/vite/platformResolve';
-import { sharedRendererDefine } from '../../plugins/vite/sharedRendererConfig';
+import {
+  sharedRendererClientBuild,
+  sharedRendererDefine,
+} from '../../plugins/vite/sharedRendererConfig';
+import { stylexPlugin, stylexTokenModules } from '../../plugins/vite/stylex';
 import { shikiCdnUrl } from './app/stubs/shikiCdn';
 import { isShikiSource } from './app/stubs/shikiSource';
 import { reportStubSurfaceGaps } from './app/stubs/surface';
-import { antdStaticCssOptions, themeVarsCssOptions } from './staticCssOptions.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '../..');
 
@@ -30,10 +32,19 @@ const shikiVersion = JSON.parse(
   readFileSync(path.resolve(repoRoot, 'node_modules/shiki/package.json'), 'utf8'),
 ).version as string;
 
+// Kept out of both builds: each one alone drags the chat store, the tool store
+// and the model runtime into the graph (about half its files), and with them a
+// rebuild for nearly every PR.
+const sharedStubs: Record<string, string> = {
+  '@/services/llmRelay': path.resolve(import.meta.dirname, 'app/stubs/llmRelay.ts'),
+  '@/store/agent': path.resolve(import.meta.dirname, 'app/stubs/agentStore.ts'),
+  '@/store/electron': path.resolve(import.meta.dirname, 'app/stubs/electronStore.ts'),
+};
+
 const ssrStubs: Record<string, string> = {
+  ...sharedStubs,
   '@/libs/trpc/client': path.resolve(import.meta.dirname, 'app/stubs/trpcClient.ts'),
   '@/services/global': path.resolve(import.meta.dirname, 'app/stubs/globalService.ts'),
-  '@/store/electron': path.resolve(import.meta.dirname, 'app/stubs/electronStore.ts'),
   '@/store/file': path.resolve(import.meta.dirname, 'app/stubs/fileStore.ts'),
   '@/utils/i18n/loadI18nNamespaceModule': path.resolve(
     import.meta.dirname,
@@ -57,6 +68,7 @@ const i18nClientStub = path.resolve(
 );
 
 const clientStubs: Record<string, string> = {
+  ...sharedStubs,
   '@/libs/trpc/client': path.resolve(import.meta.dirname, 'app/stubs/trpcClient.client.ts'),
   '@/utils/i18n/loadI18nNamespaceModule': i18nClientStub,
 };
@@ -83,8 +95,20 @@ const workbenchClientShikiCdn = (): Plugin => ({
 
 // Referenced in the client graph only from store tails that never execute in
 // workbench flows; requesting one at runtime degrades to raw keys instead of
-// bundling 18 locale files each.
-const I18N_DEAD_NS = new Set(['electron', 'file', 'modelProvider', 'setting', 'topic', 'video']);
+// bundling 18 locale files each. `agent` is pulled in by the agent-share
+// visitor upload branch of the chat upload store, a surface workbench has no
+// route for.
+const I18N_DEAD_NS = new Set([
+  'agent',
+  'electron',
+  'file',
+  'modelProvider',
+  // Project conversations (the chat store's own-device notices) never start in workbench.
+  'project',
+  'setting',
+  'topic',
+  'video',
+]);
 
 const I18N_NS_PATTERNS = [
   /useTranslation\(\s*['"]([A-Za-z]+)['"]/g,
@@ -252,41 +276,6 @@ const buildInputsManifest = (): Plugin => ({
   },
 });
 
-const staticCssDevServe = (): Plugin => {
-  const cache = new Map<string, string>();
-  const serve = async (kind: 'antd' | 'themeVars') => {
-    if (!cache.has(kind)) {
-      const { buildAntdStaticCss, buildThemeVarsCss } = await import('@lobehub/ui/static-css');
-      cache.set(
-        kind,
-        kind === 'antd'
-          ? buildAntdStaticCss(antdStaticCssOptions).css
-          : buildThemeVarsCss(themeVarsCssOptions).css,
-      );
-    }
-    return cache.get(kind)!;
-  };
-
-  return {
-    apply: 'serve',
-    configureServer(server) {
-      server.middlewares.use(async (req, res, next) => {
-        const url = req.url ?? '';
-        const kind = /^\/assets\/antd-[a-f0-9]+\.css/.test(url)
-          ? ('antd' as const)
-          : /^\/assets\/theme-vars-[a-f0-9]+\.css/.test(url)
-            ? ('themeVars' as const)
-            : undefined;
-        if (!kind) return next();
-        res.setHeader('Content-Type', 'text/css; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.end(await serve(kind));
-      });
-    },
-    name: 'workbench-static-css-dev-serve',
-  };
-};
-
 const backendProxy = Object.fromEntries(
   ['/api', '/oidc', '/trpc', '/webapi'].map((prefix) => [
     prefix,
@@ -299,8 +288,8 @@ const isDev = process.env.NODE_ENV !== 'production';
 export default defineConfig({
   base: isDev ? '/' : process.env.VITE_CDN_BASE || '/',
   environments: {
-    client: { define },
-    ssr: { define: ssrDefine },
+    client: { build: sharedRendererClientBuild, define },
+    ssr: { define: ssrDefine, optimizeDeps: { exclude: [...stylexTokenModules] } },
   },
   plugins: [
     process.env.WORKBENCH_CHUNK_REPORT ? ssrChunkReport() : undefined,
@@ -318,13 +307,19 @@ export default defineConfig({
     viteNodeModuleStub(),
     vitePlatformResolve('mobile'),
     cloudflare({ viteEnvironment: { name: 'ssr' } }),
-    lobeStaticCssPlugin({ antd: antdStaticCssOptions, themeVars: themeVarsCssOptions }),
-    staticCssDevServe(),
+    // Both environments render StyleX components; the client build emits the CSS.
+    stylexPlugin(),
     reactRouter(),
     ...lobeIconImports(),
   ],
   optimizeDeps: {
-    exclude: ['shiki', '@shikijs/core', '@shikijs/stream', '@shikijs/transformers'],
+    exclude: [
+      'shiki',
+      '@shikijs/core',
+      '@shikijs/stream',
+      '@shikijs/transformers',
+      ...stylexTokenModules,
+    ],
   },
   resolve: {
     tsconfigPaths: true,

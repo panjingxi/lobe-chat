@@ -1,7 +1,9 @@
 'use client';
 
 import type { BuiltinInspectorProps } from '@lobechat/types';
-import { createStaticStyles, cx } from 'antd-style';
+import { cx } from '@lobehub/ui';
+import { cssVar } from '@lobehub/ui/stylex/cssVar.stylex';
+import * as stylex from '@stylexjs/stylex';
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -9,12 +11,9 @@ import { highlightTextStyles, inspectorTextStyles, shinyTextStyles } from '@/sty
 
 import type { ReadKnowledgeArgs, ReadKnowledgeState } from '../../..';
 
-const styles = createStaticStyles(({ css, cssVar }) => ({
-  moreFiles: css`
-    margin-inline-start: 4px;
-    color: ${cssVar.colorTextTertiary};
-  `,
-}));
+const styles = stylex.create({
+  moreFiles: { marginInlineStart: '4px', color: cssVar.colorTextTertiary },
+});
 
 export const ReadKnowledgeInspector = memo<
   BuiltinInspectorProps<ReadKnowledgeArgs, ReadKnowledgeState>
@@ -33,7 +32,7 @@ export const ReadKnowledgeInspector = memo<
       return (
         <div className={inspectorTextStyles.root}>
           <span className={shinyTextStyles.shinyText}>
-            {t('builtins.lobe-knowledge-base.apiName.readKnowledge')}
+            {t('builtins.builtin-knowledge-base.apiName.readKnowledge')}
           </span>
         </div>
       );
@@ -41,7 +40,7 @@ export const ReadKnowledgeInspector = memo<
     return (
       <div className={inspectorTextStyles.root}>
         <span className={shinyTextStyles.shinyText}>
-          {t('builtins.lobe-knowledge-base.apiName.readKnowledge')}:{' '}
+          {t('builtins.builtin-knowledge-base.apiName.readKnowledge')}:{' '}
         </span>
         <span className={highlightTextStyles.gold}>
           {fileCount} {fileCount === 1 ? 'file' : 'files'}
@@ -58,8 +57,10 @@ export const ReadKnowledgeInspector = memo<
         <>
           <span className={highlightTextStyles.gold}>{firstFilename}</span>
           {remainingCount > 0 && (
-            <span className={styles.moreFiles}>
-              {t('builtins.lobe-knowledge-base.inspector.andMoreFiles', { count: remainingCount })}
+            <span {...stylex.props(styles.moreFiles)}>
+              {t('builtins.builtin-knowledge-base.inspector.andMoreFiles', {
+                count: remainingCount,
+              })}
             </span>
           )}
         </>
@@ -80,7 +81,7 @@ export const ReadKnowledgeInspector = memo<
     <div className={inspectorTextStyles.root}>
       <span style={{ marginInlineStart: 2 }}>
         <span className={cx(isLoading && shinyTextStyles.shinyText)}>
-          {t('builtins.lobe-knowledge-base.apiName.readKnowledge')}:{' '}
+          {t('builtins.builtin-knowledge-base.apiName.readKnowledge')}:{' '}
         </span>
         {renderFileInfo()}
       </span>

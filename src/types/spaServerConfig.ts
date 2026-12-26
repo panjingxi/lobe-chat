@@ -1,5 +1,6 @@
 import type { IFeatureFlags } from '@/config/featureFlags';
-import type { GlobalServerConfig } from '@/types/serverConfig';
+import type { GlobalRuntimeConfig, GlobalServerConfig } from '@/types/serverConfig';
+import type { UserInitializationState } from '@/types/user';
 
 export interface AnalyticsConfig {
   clarity?: { projectId: string };
@@ -9,7 +10,6 @@ export interface AnalyticsConfig {
   posthog?: { debug: boolean; host: string; key: string };
   reactScan?: { apiKey: string };
   umami?: { scriptUrl: string; websiteId: string };
-  vercel?: { debug: boolean; enabled: boolean };
   xAds?: {
     eventIds?: Record<string, string | undefined>;
     pixelId: string;
@@ -19,6 +19,7 @@ export interface AnalyticsConfig {
 
 export interface SPAClientEnv {
   marketBaseUrl?: string;
+  marketSkillInstallBaseUrl?: string;
   pyodideIndexUrl?: string;
   pyodidePipIndexUrl?: string;
   s3FilePath?: string;
@@ -38,4 +39,15 @@ export interface SPAServerConfig {
   config: GlobalServerConfig;
   featureFlags: Partial<IFeatureFlags>;
   isMobile: boolean;
+}
+
+export type MainSPAConfig = Omit<SPAServerConfig, 'isMobile'>;
+
+/**
+ * Signed-in user's data rendered into the main SPA shell, so the first render
+ * does not wait for the session check, `getUserState()` and `getGlobalConfig()`.
+ */
+export interface SPABootstrap {
+  globalConfig: GlobalRuntimeConfig;
+  userState: UserInitializationState & { userId: string };
 }

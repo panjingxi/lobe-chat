@@ -9,18 +9,22 @@ import {
   updateBotRuntimeStatus,
 } from '@/server/services/gateway/runtimeStatus';
 
+import { warnAttachmentFailures } from '../attachmentDelivery';
+import { MAX_IN_MEMORY_ATTACHMENT_BYTES } from '../loadAttachmentBuffer';
 import {
   type BotPlatformRuntimeContext,
   type BotProviderConfig,
   ClientFactory,
+  type ExtractFilesResult,
   messengerContentText,
   type PlatformClient,
   type PlatformMessenger,
+  type ReplyTargets,
   type UsageStats,
   type ValidationResult,
 } from '../types';
 import { formatUsageStats } from '../utils';
-import { SLACK_API_BASE, SlackApi } from './api';
+import { SLACK_API_BASE, SlackApi, SlackFileTooLargeError } from './api';
 import { SlackSocketModeConnection } from './gateway';
 import { markdownToSlackMrkdwn } from './markdownToMrkdwn';
 import { sendSlackAttachments } from './sendAttachments';
@@ -43,6 +47,37 @@ function extractThreadTs(platformThreadId: string): string | undefined {
   return platformThreadId.split(':')[2];
 }
 
+/**
+ * A top-level channel message arrives keyed by the thread under it (`slack:<channel>:<ts>`: the
+ * adapter uses `thread_ts ?? ts`, and the message id is its own `ts`), so it is top-level exactly
+ * when the two match. Its reply can stay in that thread or go to the channel (`slack:<channel>`,
+ * posted without `thread_ts`). DMs and replies inside a thread answer where they are.
+ */
+function slackReplyTargets(
+  platformThreadId: string,
+  message: { id?: string },
+): ReplyTargets | undefined {
+  const channelId = extractChannelId(platformThreadId);
+  const threadTs = extractThreadTs(platformThreadId);
+  if (!channelId || !threadTs || channelId.startsWith('D')) return undefined;
+  if (message.id !== threadTs) return undefined;
+
+  return {
+    channel: `slack:${channelId}`,
+    // A Slack thread has no name, and it exists once the first reply lands in it.
+    namesThread: false,
+    openThread: async () => platformThreadId,
+  };
+}
+
+/**
+ * `slack:<channel>` is a reply posted at the top level of the channel. Subscribing it would route
+ * every later message in the channel to the bot, so only a thread is subscribed.
+ */
+function isSlackSubscribable(platformThreadId: string): boolean {
+  return platformThreadId.split(':').length !== 2;
+}
+
 // ---------- Shared runtime operations mixin ----------
 
 function createMessenger(config: BotProviderConfig, platformThreadId: string): PlatformMessenger {
@@ -56,13 +91,14 @@ function createMessenger(config: BotProviderConfig, platformThreadId: string): P
       const text = messengerContentText(content);
       const attachments = typeof content === 'string' ? undefined : content.attachments;
       if (attachments?.length) {
-        const delivered = await sendSlackAttachments(slack, {
+        const sent = await sendSlackAttachments(slack, {
           attachments,
           channelId,
           initialComment: text,
           threadTs,
         });
-        if (delivered > 0) return;
+        warnAttachmentFailures('bot-platform:slack:reply', sent.failures);
+        if (sent.delivered > 0) return;
         // All attachments failed → fall through to text-only so the reply
         // still reaches the user.
       }
@@ -107,7 +143,7 @@ function createMessenger(config: BotProviderConfig, platformThreadId: string): P
 async function slackExtractFiles(
   api: SlackApi,
   message: Message,
-): Promise<AttachmentSource[] | undefined> {
+): Promise<AttachmentSource[] | ExtractFilesResult | undefined> {
   const attachments = (message as any).attachments as
     | Array<{
         height?: number;
@@ -124,6 +160,12 @@ async function slackExtractFiles(
   log('extractFiles: msgId=%s, attachments=%d', (message as any).id, attachments.length);
 
   const results: AttachmentSource[] = [];
+  // Files refused by the in-memory cap: told to the agent, not silently dropped.
+  const warnings: string[] = [];
+  const tooLargeWarning = (name: string | undefined, bytes: number) =>
+    `File "${name ?? 'attachment'}" (${(bytes / 1024 / 1024).toFixed(1)} MB) exceeds the ${
+      MAX_IN_MEMORY_ATTACHMENT_BYTES / 1024 / 1024
+    } MB attachment limit and could not be processed.`;
 
   for (const att of attachments) {
     if (!att.url) {
@@ -132,6 +174,11 @@ async function slackExtractFiles(
         att.type,
         att.name,
       );
+      continue;
+    }
+    if (att.size && att.size > MAX_IN_MEMORY_ATTACHMENT_BYTES) {
+      log('extractFiles: %s is %d bytes, over the cap; skipped', att.name, att.size);
+      warnings.push(tooLargeWarning(att.name, att.size));
       continue;
     }
     try {
@@ -149,10 +196,16 @@ async function slackExtractFiles(
         att.type,
       );
     } catch (error) {
+      if (error instanceof SlackFileTooLargeError) {
+        warnings.push(tooLargeWarning(att.name, error.bytes));
+      }
       log('extractFiles: downloadFile failed for %s: %O', att.name ?? 'attachment', error);
     }
   }
 
+  if (warnings.length > 0) {
+    return { files: results.length > 0 ? results : undefined, warnings };
+  }
   return results.length > 0 ? results : undefined;
 }
 
@@ -226,12 +279,35 @@ class SlackWebhookClient implements PlatformClient {
     return createMessenger(this.config, platformThreadId);
   }
 
-  async extractFiles(message: Message): Promise<AttachmentSource[] | undefined> {
+  getReplyTargets(
+    platformThreadId: string,
+    message: { id?: string; raw?: unknown },
+  ): ReplyTargets | undefined {
+    return slackReplyTargets(platformThreadId, message);
+  }
+
+  shouldSubscribe(platformThreadId: string): boolean {
+    return isSlackSubscribable(platformThreadId);
+  }
+
+  async extractFiles(
+    message: Message,
+  ): Promise<AttachmentSource[] | ExtractFilesResult | undefined> {
     return slackExtractFiles(this.api, message);
   }
 
   extractChatId(platformThreadId: string): string {
     return extractChannelId(platformThreadId);
+  }
+
+  /**
+   * A reply thread is `slack:<channel>:<thread_ts>`, and `readMessages` only
+   * knows channels (`conversations.history`) — reading the parent channel
+   * would hand the model unrelated traffic while calling it "this
+   * conversation". Only a plain channel / DM identifies itself exactly.
+   */
+  extractConversationId(platformThreadId: string): string | undefined {
+    return extractThreadTs(platformThreadId) ? undefined : extractChannelId(platformThreadId);
   }
 
   formatMarkdown(markdown: string): string {
@@ -415,12 +491,35 @@ class SlackSocketModeClient implements PlatformClient {
     return createMessenger(this.config, platformThreadId);
   }
 
-  async extractFiles(message: Message): Promise<AttachmentSource[] | undefined> {
+  getReplyTargets(
+    platformThreadId: string,
+    message: { id?: string; raw?: unknown },
+  ): ReplyTargets | undefined {
+    return slackReplyTargets(platformThreadId, message);
+  }
+
+  shouldSubscribe(platformThreadId: string): boolean {
+    return isSlackSubscribable(platformThreadId);
+  }
+
+  async extractFiles(
+    message: Message,
+  ): Promise<AttachmentSource[] | ExtractFilesResult | undefined> {
     return slackExtractFiles(this.api, message);
   }
 
   extractChatId(platformThreadId: string): string {
     return extractChannelId(platformThreadId);
+  }
+
+  /**
+   * A reply thread is `slack:<channel>:<thread_ts>`, and `readMessages` only
+   * knows channels (`conversations.history`) — reading the parent channel
+   * would hand the model unrelated traffic while calling it "this
+   * conversation". Only a plain channel / DM identifies itself exactly.
+   */
+  extractConversationId(platformThreadId: string): string | undefined {
+    return extractThreadTs(platformThreadId) ? undefined : extractChannelId(platformThreadId);
   }
 
   formatMarkdown(markdown: string): string {

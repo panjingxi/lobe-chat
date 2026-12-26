@@ -8,39 +8,107 @@ export interface ModelPricingContext {
 
 /** Request-scoped data available to dynamic model router resolution. */
 export interface RouterRuntimeRequestContext {
+  /**
+   * Caller metadata of the request being routed (for example its topic id), so a router can
+   * derive per-request channel options such as a sticky-session header.
+   */
+  metadata?: Record<string, unknown>;
   model?: string;
   pricingContext?: ModelPricingContext;
 }
 
 export enum RequestTrigger {
+  /** Agent profile autocomplete: title, description, tags and avatar emoji. */
+  AgentMeta = 'agent_meta',
   AgentShare = 'agent_share',
   AgentSignal = 'agent_signal',
   Api = 'api',
+  /** Speech-to-text transcription, e.g. voice messages and `lh generate asr`. */
+  Asr = 'asr',
   Bot = 'bot',
+  /** Agent builder suggestion chips. */
+  BuilderSuggestion = 'builder_suggestion',
   Chat = 'chat',
   Cli = 'cli',
+  /** Context compression summary that replaces older messages in a conversation. */
+  ContextCompression = 'context_compression',
   Cron = 'cron',
   Eval = 'eval',
+  /** Agent self-evolution: expertise ingestion, domain drafts and consolidation. */
+  Expertise = 'expertise',
   FileEmbedding = 'file_embedding',
+  /** Follow-up suggestions generated after an assistant reply. */
+  FollowUp = 'follow_up',
+  /** Image / video generation topic title summaries. */
+  GenerationTopicTitle = 'generation_topic_title',
+  /** Goal planning: exploration, acceptance criteria drafts and decomposition. */
+  Goal = 'goal',
+  /** Rolling history summary stored on a topic. */
+  HistorySummary = 'history_summary',
   Image = 'image',
+  /**
+   * A message arrived on one of the agent's own accounts (e.g. mail) and
+   * woke it. Mirrors {@link RequestTrigger.Scm}: an external event delivered to
+   * an identity the agent owns, rather than a user turn.
+   */
+  Inbox = 'inbox',
+  /** Chat input inline completion suggestions while the user is typing. */
+  InputCompletion = 'input_completion',
+  McpEvent = 'mcp_event',
   Memory = 'memory',
   MultimodalAnalysis = 'multimodal_analysis',
+  /** Text-to-music generation from a music generation topic. */
+  Music = 'music',
   Notify = 'notify',
   Onboarding = 'onboarding',
   Openapi = 'openapi',
+  /** Rewrite of an image / video generation prompt. */
+  PromptRewrite = 'prompt_rewrite',
+  /** Connectivity check from the provider settings page. */
+  ProviderCheck = 'provider_check',
   /** A run the user deferred to a future time (`topic.metadata.scheduledRun`). */
   Scheduled = 'scheduled',
+  /** A provider event on a pull request (CI failure, review) woke the agent that opened it. */
+  Scm = 'scm',
   SemanticSearch = 'semantic_search',
   SignupEmailLLMReview = 'signup_email_llm_review',
+  /** Task runs and their auxiliary calls (briefs, handoff, intent, instructions). */
+  Task = 'task',
+  /**
+   * The creator agent woken in its own conversation to pick up finished task
+   * results (`taskResultBridge`). Server-started, but it continues the user's
+   * conversation on the main spine, unlike {@link RequestTrigger.Task} runs.
+   */
+  TaskCallback = 'task_callback',
+  /** Thread (sub-topic) title summaries. */
+  ThreadTitle = 'thread_title',
+  /**
+   * @deprecated Legacy bucket for every title summary. New requests use
+   * {@link RequestTrigger.TopicTitle}, {@link RequestTrigger.ThreadTitle} or
+   * {@link RequestTrigger.GenerationTopicTitle}; kept so historical logs still resolve a label.
+   */
   Topic = 'topic',
+  /** Server-side topic classification that runs after the auto summary. */
+  TopicAnalysis = 'topic_analysis',
+  /** Server-side topic auto summary (description + rolling summary). */
+  TopicSummary = 'topic_summary',
+  /** Chat topic title summaries, both client and server generated. */
+  TopicTitle = 'topic_title',
+  /** Translation of a chat message or a generation prompt, including language detection. */
+  Translate = 'translate',
+  /** Text-to-speech synthesis, e.g. `lh generate tts`. */
+  Tts = 'tts',
+  /** Acceptance verification: plan generation, judging, review prediction and reports. */
+  Verify = 'verify',
   Video = 'video',
+  /** An Agent run a generic inbound webhook call started. */
+  Webhook = 'webhook',
 }
 
 /**
  * Everything one shared-agent visitor run carries: WHO the run belongs to
  * (`agentId` / `shareId` / `visitorUserId`), WHAT the visitor is allowed to
- * reach (`allowReadMemory` / `toolGrants` / `knowledgeBaseIds`), and HOW
- * much of the run is shown back to them (`showErrorDetails` / `showModelInfo`).
+ * reach (`allowReadMemory` / `toolGrants` / `knowledgeBaseIds`).
  *
  * Single source of truth for the runtime-side share marker: it is stamped once
  * at operation creation onto `state.metadata.agentShareVisitor` and read back
@@ -65,6 +133,13 @@ export interface AgentShareVisitorContext {
    */
   allowReadMemory?: boolean;
   /**
+   * Whether this visitor may run on the agent's execution environment, as
+   * resolved from `shareConfig.deviceAccess` when the run started. Lets the
+   * dispatch-time gates (device builtins, device-only MCP) re-apply the same
+   * decision the assembled tool set was built with.
+   */
+  canUseDevice?: boolean;
+  /**
    * The agent's OWN persisted knowledge-base assignment, never derived from
    * visitor input, so `isShareBlockedDataToolCall` can id-scope
    * `viewKnowledgeBase`'s `id` argument. Always empty today (a share grants no
@@ -73,21 +148,24 @@ export interface AgentShareVisitorContext {
   knowledgeBaseIds?: string[];
   /**
    * The `agentShares.id` this run was authorized against — the revocation
-   * token re-checked at every step boundary (see
-   * `AgentShareModel.isRunStillAuthorized`).
+   * token re-checked at every step boundary.
    */
   shareId: string;
-  /** `AgentShareConfig.showErrorDetails` — gates visitor-facing error redaction. */
-  showErrorDetails?: boolean;
-  /** `AgentShareConfig.showModelInfo` — gates visitor-facing model/provider/usage redaction. */
-  showModelInfo?: boolean;
+  /**
+   * Mirrors `shareConfig.skillGrants` so the skill runtime can enforce the same
+   * per-skill allowlist the operation's skill pool was built from. Absent or
+   * empty grants no skill. Carried separately from {@link toolGrants} because a
+   * skill grant also governs the no-tool pinned-content path.
+   */
+  skillGrants?: string[];
   /**
    * Mirrors `shareConfig.toolGrants` so tool runtimes that resolve their
-   * target outside `toolManifestMap` (e.g. `activateSkill`,
-   * `lobe-topic-reference`) can apply the same allowlist the assembled tool set
+   * target outside `toolManifestMap` (e.g. `activateSkill`) can apply the same allowlist the assembled tool set
    * already enforces.
    */
   toolGrants?: AgentShareToolGrant[];
+  /** Server-resolved scope for visitor-funded work. Absence keeps creator funding. */
+  visitorScope?: { provider: string; workspaceId: string | null };
   /** The visitor's user id, under which the run's spend is attributed. */
   visitorUserId: string;
 }
@@ -125,18 +203,58 @@ export const toAgentShareVisitorIds = (ctx: AgentShareVisitorContext): AgentShar
  */
 export interface SpendOrigin {
   /**
-   * Present only for a shared-agent visitor run. The JSON key `agentShare` is
+   * Present only for a creator-funded visitor run. The JSON key `agentShare` is
    * persisted into spend-log / budget-reservation metadata and queried by
    * `SpendLogModel` — do NOT rename it.
    */
   agentShare?: AgentShareVisitorIds;
+  /**
+   * Root agent of the agent run that triggered this spend (server-derived,
+   * never request input), so async generation counts toward the same agent
+   * as the run's LLM calls.
+   */
+  billingAgentId?: string;
   /** Request source, see {@link RequestTrigger}. */
   trigger?: string;
+  /** Attribution only. Funding follows this visitor's ordinary account in the named scope. */
+  visitorShare?: AgentShareVisitorIds & { workspaceId: string | null };
 }
+
+export const shareSpendOrigin = (ctx: AgentShareVisitorContext): SpendOrigin => {
+  const ids = toAgentShareVisitorIds(ctx);
+  return ctx.visitorScope
+    ? { visitorShare: { ...ids, workspaceId: ctx.visitorScope.workspaceId } }
+    : { agentShare: ids };
+};
+
+/**
+ * Drop the server-only {@link SpendOrigin} attribution keys from metadata a
+ * client sent. They decide who pays for a call (a share's cap, an agent's
+ * budget), so a request must never set them; only the server runtime stamps
+ * them. Apply wherever client metadata is forwarded into a model call.
+ */
+export const omitServerSpendOrigin = <T extends Record<string, unknown>>(
+  metadata: T | undefined,
+): Omit<T, 'agentShare' | 'billingAgentId' | 'visitorShare'> | undefined => {
+  if (!metadata) return undefined;
+  const {
+    agentShare: _agentShare,
+    billingAgentId: _billingAgentId,
+    visitorShare: _visitorShare,
+    ...rest
+  } = metadata;
+  return rest;
+};
 
 // ******* Runtime Biz Error ******* //
 export const AgentRuntimeErrorType = {
   AgentRuntimeError: 'AgentRuntimeError', // Agent Runtime module runtime error
+  /**
+   * A run of an external agent CLI (Claude Code, Codex, …) failed. What went wrong is the kind in
+   * `HETERO_ERROR_SPECS` and its `H` number, so this code has no entry in `ERROR_CODE_SPECS`.
+   * Records written before this code existed carry `AgentRuntimeError` instead.
+   */
+  HeteroAgentRuntimeError: 'HeteroAgentRuntimeError',
   /**
    * The `parent_id` referenced by an assistant / tool message no longer exists
    * in the database — usually because the user deleted the topic / parent
@@ -192,6 +310,8 @@ export const AgentRuntimeErrorType = {
   ProviderServiceUnavailable: 'ProviderServiceUnavailable',
   /** Network timeout / connection drop talking to the provider. */
   ProviderNetworkError: 'ProviderNetworkError',
+  /** Provider timed out while downloading a remote image or file URL. */
+  RemoteMediaDownloadTimeout: 'RemoteMediaDownloadTimeout',
   /** Proxy/router has no channel for the requested model (key pool exhausted, no upstream). */
   NoAvailableChannel: 'NoAvailableChannel',
   /** Upstream content-moderation / safety filter rejected the input or output. */
@@ -200,6 +320,19 @@ export const AgentRuntimeErrorType = {
   CapabilityNotSupported: 'CapabilityNotSupported',
   /** Provider rejected the request as malformed (bad JSON, schema validation, etc.). */
   InvalidRequestFormat: 'InvalidRequestFormat',
+  /** Upstream rejected the serialized request body as too large (HTTP 413). */
+  RequestBodyTooLarge: 'RequestBodyTooLarge',
+  /**
+   * Upstream rejected the request for carrying more images than the channel allows
+   * (e.g. Azure OpenAI caps each request at 50). The limit is per channel, so another
+   * route for the same model may still accept the request.
+   */
+  ExceededImageLimit: 'ExceededImageLimit',
+  /**
+   * A user-attached file (e.g. audio) is larger than the size this model path can inline.
+   * The file is the same on every channel, so retrying or falling back cannot help.
+   */
+  InputFileTooLarge: 'InputFileTooLarge',
   /**
    * Upstream proxy / gateway layer failed (openresty, litellm, HTML 5xx,
    * Cloudflare 525) — distinct from the provider's own service. Split out of
@@ -219,16 +352,56 @@ export const AgentRuntimeErrorType = {
   UpstreamHttpError: 'UpstreamHttpError',
   /** User-side misconfiguration (wrong base URL, missing env var, virtual-key allowlist, etc.). */
   UserConfigError: 'UserConfigError',
-  /** Gateway watchdog killed an idle agent operation — harness-side. */
+  /**
+   * The platform abandoned an operation that stopped making progress (gateway inactivity
+   * watchdog, stale lease, lost running state) — harness-side. Message: `Operation abandoned: <reason>`.
+   */
   OperationInactivityTimeout: 'OperationInactivityTimeout',
+  /**
+   * A server-side LLM call was still streaming when its step invocation was
+   * about to be killed by the host, so the harness stopped it. Deterministic
+   * enough (long thinking at high effort) that re-running the step would burn
+   * the same tokens again, so it is not retried.
+   */
+  LlmStepTimeout: 'LlmStepTimeout',
 
   InvalidOllamaArgs: 'InvalidOllamaArgs',
+  /**
+   * The provider base URL resolves to a private / reserved network address that
+   * the server is not allowed to reach (SSRF protection). The endpoint is only
+   * reachable from the user's own device.
+   */
+  ProviderBaseURLBlocked: 'ProviderBaseURLBlocked',
+  /**
+   * The model can only be reached from the user's own device, and no open
+   * LobeHub client picked up the request (no client declared it can run this
+   * provider, or none claimed the call in time). Retrying once a client is
+   * open recovers the run.
+   */
+  ClientLlmExecutorUnavailable: 'ClientLlmExecutorUnavailable',
+  /**
+   * The device running a relayed model request stopped sending output
+   * (closed, refreshed or lost its connection) before the request finished.
+   */
+  ClientLlmExecutorLost: 'ClientLlmExecutorLost',
+  /**
+   * A relayed model request on the user's device did not produce its first
+   * output, or did not finish, within the allowed time.
+   */
+  ClientLlmTimeout: 'ClientLlmTimeout',
   OllamaBizError: 'OllamaBizError',
   OllamaServiceUnavailable: 'OllamaServiceUnavailable',
 
   InvalidBedrockCredentials: 'InvalidBedrockCredentials',
   InvalidVertexCredentials: 'InvalidVertexCredentials',
   StreamChunkError: 'StreamChunkError',
+  /**
+   * The provider closed the stream without a terminal event (no stop / usage /
+   * error), e.g. its connection dropped or its server gave up mid-response.
+   * Upstream-owned and transient, unlike `StreamChunkError`, which is a chunk
+   * the harness could not parse or process.
+   */
+  ProviderStreamInterrupted: 'ProviderStreamInterrupted',
   /**
    * The model returned an empty completion — no text content, no tool calls,
    * and ~0 output tokens — typically after a stalled tool loop where it
@@ -240,6 +413,13 @@ export const AgentRuntimeErrorType = {
    * tokens, no text, and no tool calls.
    */
   ModelEmptyCompletion: 'ModelEmptyCompletion',
+  /**
+   * The output-token limit ended the turn before the model wrote any answer,
+   * usually because thinking used up the whole limit. Separate from
+   * ModelEmptyCompletion because the user can act on it (lower the reasoning
+   * effort, raise the limit), while an unchanged retry burns the same tokens.
+   */
+  ModelOutputLimitReached: 'ModelOutputLimitReached',
   /**
    * The model explicitly refused an otherwise empty completion. This stays
    * separate from ModelEmptyCompletion so users receive an actionable refusal
@@ -311,3 +491,141 @@ export const AgentRuntimeErrorType = {
 } as const;
 export type ILobeAgentRuntimeErrorType =
   (typeof AgentRuntimeErrorType)[keyof typeof AgentRuntimeErrorType];
+
+/**
+ * True when this error is the platform ending a run that stopped making progress
+ * (`Operation abandoned: <reason>`). Such a run is over: nothing it asked for is
+ * still being waited on, so a card it left `pending` can no longer be answered.
+ */
+export const isAbandonedRunError = (error: unknown): boolean =>
+  (error as { type?: unknown } | null | undefined)?.type ===
+  AgentRuntimeErrorType.OperationInactivityTimeout;
+
+/**
+ * Device capability (in `supportedAgentRuntimes`) of a client that honors an
+ * agent run's `denyToolPermissions`: its `lh` answers Claude Code's tool
+ * permission requests with a deny instead of raising cards. An older client
+ * ignores the flag and lets whoever sees the card approve, so a share
+ * visitor's Claude Code run only goes to a connection that advertises it.
+ */
+export const DENY_TOOL_PERMISSIONS_RUNTIME = 'deny-tool-permissions-v1';
+
+/**
+ * Device capability of a client whose `lh hetero exec` mounts a run's caller
+ * tools (`POST /runs` `tools`) on its `lobe_cc` MCP server. A run that carries
+ * caller tools only goes to a connection that advertises it: an older client
+ * would run the agent without them.
+ */
+export const HETERO_CALLER_TOOLS_RUNTIME = 'hetero-caller-tools-v1';
+
+/**
+ * Device capability of a client whose `lh hetero exec` enforces Brain-Hand
+ * lockdown (`--tools "" --strict-mcp-config --disable-slash-commands --setting-sources ""`,
+ * isolated empty cwd) and mounts direct Hand MCP tools on `lobe_cc`. A
+ * brain-hand run only dispatches to a connection advertising this capability.
+ */
+export const HETERO_HAND_PROXY_RUNTIME = 'hetero-hand-proxy-v1';
+
+/**
+ * Device capability of a client that supports Brain-Hand execution via
+ * `lh device exec` / `lh device read|edit|write|cp`: runs the native CLI
+ * harness in an isolated empty scratch directory, pre-binds the Hand device
+ * and working directory in `sessionDevice`, and refuses raw OAuth credentials
+ * on `LOBEHUB_BRAIN_ONLY=1` nodes.
+ */
+export const HETERO_BRAIN_EXEC_RUNTIME = 'hetero-brain-exec-v1';
+
+/**
+ * Device capability of a client that redeems a run's `credentialTicket` with the login of the
+ * person who connected it, so the saved keys they allowed reach a run on their own computer. An
+ * older client ignores the ticket there, so an agent on it is told a key card would not help.
+ */
+export const OWN_RUN_CREDENTIALS_RUNTIME = 'own-run-credentials-v1';
+
+export type HeteroBuiltinTools = 'default' | 'none';
+
+/**
+ * Brain-hand execution mode for a locked-down heterogeneous CLI (Claude Code).
+ * When set, native local tools and host settings are stripped on the Brain and
+ * file/shell operations proxy through first-class MCP tools on `lobe_cc` to
+ * the chosen Hand target (`local-system` device or `cloud-sandbox`).
+ */
+export type HeteroHandToolsMode = 'cloud-sandbox' | 'local-system' | 'none';
+
+/**
+ * Pre-bound Hand target for a Brain-Hand run operating via `lh device exec` and
+ * `lh device read|edit|write|cp`. The Brain CLI keeps its native harness in an
+ * isolated empty scratch directory and pre-seeds `sessionDevice` with this
+ * target so Turn-1 commands hit the user's device and working directory directly.
+ */
+export interface HeteroBrainExecTarget {
+  /** Human-readable name/hostname of the Hand device, when known. */
+  deviceName?: string;
+  /** Gateway device ID of the Hand machine (present when `mode === 'local-system'`). */
+  handDeviceId?: string;
+  /** Gateway workspace pool of the Hand device (`undefined` for personal devices). */
+  handDeviceWorkspaceId?: string;
+  /** Resolved working directory on the Hand device. */
+  handWorkingDirectory?: string;
+  mode: HeteroHandToolsMode;
+}
+
+/**
+ * Authoritative Hand execution target persisted on `agent_operations.metadata.heteroHand`
+ * and read exclusively server-side by `HeteroToolBridge`.
+ */
+export interface HeteroHandTarget {
+  /** Gateway device ID of the Hand machine (when `mode === 'local-system'`). */
+  deviceId?: string;
+  /** Gateway workspace pool of the Hand device (`undefined` for personal devices). */
+  deviceWorkspaceId?: string;
+  /** Whether shell commands on the local Hand are fenced by the device sandbox. */
+  localSandbox?: boolean;
+  localSandboxNetwork?: boolean;
+  mode: HeteroHandToolsMode;
+  /** Resolved working directory on the Hand device. */
+  workingDirectory?: string;
+}
+
+export interface HeteroCallerTool {
+  description?: string;
+  name: string;
+  parameters?: Record<string, unknown>;
+}
+
+export const isHeteroBuiltinTools = (value: unknown): value is HeteroBuiltinTools =>
+  value === 'default' || value === 'none';
+
+export const isHeteroHandToolsMode = (value: unknown): value is HeteroHandToolsMode =>
+  value === 'local-system' || value === 'cloud-sandbox' || value === 'none';
+
+export const isHeteroBrainExecTarget = (value: unknown): value is HeteroBrainExecTarget => {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  if (!isHeteroHandToolsMode(obj.mode)) return false;
+  if (obj.deviceName !== undefined && typeof obj.deviceName !== 'string') return false;
+  if (obj.handDeviceId !== undefined && typeof obj.handDeviceId !== 'string') return false;
+  if (obj.handDeviceWorkspaceId !== undefined && typeof obj.handDeviceWorkspaceId !== 'string')
+    return false;
+  if (obj.handWorkingDirectory !== undefined && typeof obj.handWorkingDirectory !== 'string')
+    return false;
+  return true;
+};
+
+export const toHeteroCallerTools = (value: unknown): HeteroCallerTool[] => {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): HeteroCallerTool[] => {
+    if (!item || typeof item !== 'object') return [];
+    const { description, name, parameters } = item as Record<string, unknown>;
+    if (typeof name !== 'string' || !name) return [];
+    return [
+      {
+        ...(typeof description === 'string' && { description }),
+        name,
+        ...(parameters && typeof parameters === 'object' && !Array.isArray(parameters)
+          ? { parameters: parameters as Record<string, unknown> }
+          : {}),
+      },
+    ];
+  });
+};

@@ -3,12 +3,22 @@ import type { BuiltinToolManifest } from '@lobechat/types';
 import { systemPrompt } from './systemRole';
 import { GroupAgentBuilderApiName, GroupAgentBuilderIdentifier } from './types';
 
+/**
+ * Member tools act on the group being edited by default. A group created mid-run
+ * with `createGroup` is not that group, so every member tool can name it.
+ */
+const targetGroupIdProperty = {
+  description:
+    'The group to act on. Omit to use the group being edited; after createGroup, pass the groupId it returned.',
+  type: 'string',
+};
+
 export const GroupAgentBuilderManifest: BuiltinToolManifest = {
   api: [
     // ==================== Agent Info ====================
     {
       description:
-        'Get detailed information about a specific agent, including their capabilities, available tools, and configuration. Use this to check if an agent has tools before deciding between speak vs executeAgentTask.',
+        'Get detailed information about a specific agent, including their capabilities, available tools, and configuration. Use this when the injected title and description are not enough, for example to read the system prompt of a member.',
       name: GroupAgentBuilderApiName.getAgentInfo,
       parameters: {
         properties: {
@@ -16,6 +26,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             description: 'The ID of the agent to get information about.',
             type: 'string',
           },
+          groupId: targetGroupIdProperty,
         },
         required: ['agentId'],
         type: 'object',
@@ -61,6 +72,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             description: 'A brief description of what this agent does and its expertise.',
             type: 'string',
           },
+          groupId: targetGroupIdProperty,
           systemRole: {
             description:
               "The system prompt that defines the agent's behavior, personality, and capabilities.",
@@ -72,7 +84,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
           },
           tools: {
             description:
-              'Array of tool identifiers to enable for this agent. Use identifiers from official_tools context (e.g., "lobe-cloud-sandbox", "web-crawler").',
+              'Array of tool identifiers to enable for this agent. Use identifiers from available_official_tools context (e.g., "lobe-cloud-sandbox", "lobe-web-browsing").',
             items: { type: 'string' },
             type: 'array',
           },
@@ -92,10 +104,6 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             description: "An emoji or image URL for the group's avatar.",
             type: 'string',
           },
-          backgroundColor: {
-            description: 'Background color for the group avatar (hex color code).',
-            type: 'string',
-          },
           description: {
             description: 'A brief description of the group.',
             type: 'string',
@@ -106,7 +114,8 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             type: 'string',
           },
           openingQuestions: {
-            description: 'Suggested opening questions for the new group.',
+            description:
+              'Suggested opening questions for the new group. Mark a part the user must fill in as [[hint]], at most two per question, e.g. "Plan a launch campaign for [[product]]".',
             items: { type: 'string' },
             type: 'array',
           },
@@ -121,10 +130,6 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             properties: {
               avatar: {
                 description: "An emoji or image URL for the supervisor agent's avatar.",
-                type: 'string',
-              },
-              backgroundColor: {
-                description: 'Background color for the supervisor avatar (hex color code).',
                 type: 'string',
               },
               description: {
@@ -198,7 +203,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
                 },
                 tools: {
                   description:
-                    'Array of tool identifiers to enable for this agent. Use identifiers from official_tools context (e.g., "lobe-cloud-sandbox", "web-crawler").',
+                    'Array of tool identifiers to enable for this agent. Use identifiers from available_official_tools context (e.g., "lobe-cloud-sandbox", "lobe-web-browsing").',
                   items: { type: 'string' },
                   type: 'array',
                 },
@@ -208,6 +213,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             },
             type: 'array',
           },
+          groupId: targetGroupIdProperty,
         },
         required: ['agents'],
         type: 'object',
@@ -223,6 +229,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             description: 'The agent identifier to invite to the group',
             type: 'string',
           },
+          groupId: targetGroupIdProperty,
         },
         required: ['agentId'],
         type: 'object',
@@ -237,6 +244,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             description: 'The agent identifier to remove from the group',
             type: 'string',
           },
+          groupId: targetGroupIdProperty,
         },
         required: ['agentId'],
         type: 'object',
@@ -330,7 +338,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
               },
               model: {
                 description:
-                  'The AI model identifier (e.g., "gpt-4o", "claude-sonnet-4-5-20250929")',
+                  'The AI model identifier, exactly as getAvailableModels returns it. Set provider together with it.',
                 type: 'string',
               },
               params: {
@@ -378,6 +386,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             description: 'The agent ID to update.',
             type: 'string',
           },
+          groupId: targetGroupIdProperty,
           prompt: {
             description: 'The new system prompt content. Supports markdown formatting.',
             type: 'string',
@@ -404,7 +413,7 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
               },
               openingQuestions: {
                 description:
-                  'Array of suggested opening questions to help users get started. Set to empty array to remove all.',
+                  'Array of suggested opening questions to help users get started. Mark a part the user must fill in as [[hint]], at most two per question, e.g. "Plan a launch campaign for [[product]]". Set to empty array to remove all.',
                 items: { type: 'string' },
                 type: 'array',
               },
@@ -420,10 +429,6 @@ export const GroupAgentBuilderManifest: BuiltinToolManifest = {
             properties: {
               avatar: {
                 description: "An emoji or image URL for the group's avatar.",
-                type: 'string',
-              },
-              backgroundColor: {
-                description: 'Background color for the group avatar (hex color code).',
                 type: 'string',
               },
               description: {

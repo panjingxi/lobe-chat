@@ -1,10 +1,10 @@
 'use client';
 
-import { Flexbox } from '@lobehub/ui';
-import { Avatar } from '@lobehub/ui/base-ui';
-import { createStaticStyles, cssVar } from 'antd-style';
+import { createStaticStyles, cssVar, Flexbox } from '@lobehub/ui';
 import { memo } from 'react';
 
+import AgentAvatar from '@/components/AgentAvatar';
+import { useAgentAvatarActivity } from '@/features/AgentAvatarActivity/useAgentAvatarActivity';
 import { AgentMigrationBadge, useAgentTransferJob } from '@/features/AgentTransferMigration';
 import { useAgentContext } from '@/features/Conversation/useAgentContext';
 import NavHeader from '@/features/NavHeader';
@@ -14,6 +14,7 @@ import { useEffectiveWorkingDirectory } from '@/hooks/useEffectiveWorkingDirecto
 import { useAgentStore } from '@/store/agent';
 import { agentSelectors, chatConfigByIdSelectors } from '@/store/agent/selectors';
 import { useElectronStore } from '@/store/electron';
+import { sidebarRow } from '@/styles/density.stylex';
 
 import HeaderActions from './HeaderActions';
 import ShareButton from './ShareButton';
@@ -111,7 +112,7 @@ const headerStyles = createStaticStyles(({ css }) => ({
     align-items: center;
     justify-content: center;
 
-    height: 44px;
+    height: ${sidebarRow.headerHeight};
 
     ${FLOATING_HEADER_QUERY} {
       display: flex;
@@ -127,7 +128,15 @@ const headerStyles = createStaticStyles(({ css }) => ({
   `,
 }));
 
-const Header = memo(() => {
+interface HeaderProps {
+  /**
+   * Lead with the agent's avatar. Split view always does; a standalone topic
+   * (`/topic/:id`) does too, since no agent sidebar says whose conversation it is.
+   */
+  showAgentAvatar?: boolean;
+}
+
+const Header = memo<HeaderProps>(({ showAgentAvatar }) => {
   const { agentId, topicId } = useAgentContext();
   // No home/desktop fallback: the IDE button should only show up once the user
   // explicitly picked a working directory (topic / agent / device default).
@@ -147,6 +156,9 @@ const Header = memo(() => {
   // the rest of the migration UI, so this adds no extra polling.
   const { data: transferJob } = useAgentTransferJob({ agentId });
 
+  const withAvatar = splitView || !!showAgentAvatar;
+  const avatarActivity = useAgentAvatarActivity(withAvatar ? agentId : undefined);
+
   return (
     <div className={headerStyles.container}>
       <NavHeader
@@ -158,11 +170,15 @@ const Header = memo(() => {
             className={headerStyles.leftContent}
             gap={4}
           >
-            {splitView && agentMeta && (
-              <Avatar
+            {withAvatar && agentMeta && (
+              <AgentAvatar
+                {...avatarActivity.avatar}
+                {...avatarActivity.hover}
+                agentId={agentId}
                 alt={agentMeta.title}
                 avatar={agentMeta.avatar}
                 background={agentMeta.backgroundColor}
+                name={agentMeta.title}
                 shape={'square'}
                 size={24}
                 style={{ flex: 'none', marginInlineStart: 8 }}

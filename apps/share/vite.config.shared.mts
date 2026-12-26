@@ -2,7 +2,6 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { cloudflare } from '@cloudflare/vite-plugin';
-import { lobeStaticCssPlugin } from '@lobehub/ui/static-css/vite';
 import { reactRouter } from '@react-router/dev/vite';
 import { defineConfig, type Plugin, type PluginOption } from 'vite';
 
@@ -11,13 +10,11 @@ import { viteMarkdownImport } from '../../plugins/vite/markdownImport';
 import { viteNodeModuleStub } from '../../plugins/vite/nodeModuleStub';
 import { vitePlatformResolve } from '../../plugins/vite/platformResolve';
 import {
+  sharedRendererClientBuild,
   sharedRendererDedupe,
   sharedRendererDefine,
 } from '../../plugins/vite/sharedRendererConfig';
-
-interface StaticCssOptions {
-  hrefTemplate: (hash: string) => string;
-}
+import { stylexPlugin, stylexTokenModules } from '../../plugins/vite/stylex';
 
 export interface ShareRrConfigOptions {
   /** Directory holding `app/` and `src/` — the submodule copy when a host repo overlays this app. */
@@ -36,17 +33,16 @@ export interface ShareRrConfigOptions {
    * hosts pass their own resolver plugin here instead.
    */
   resolvePlugins?: PluginOption[];
-  staticCss: { antd: StaticCssOptions; themeVars: StaticCssOptions };
 }
 
 const CLIENT_MODULE_RE = /\.client(?:\.[jt]sx?)?$/;
+const CLIENT_RUNTIME_SPECIFIER_RE = /(?:\/clientModelRuntime|\/executors(?:\/index)?)$/;
 
 export const createShareRrConfig = ({
   appRoot,
   extraSsrStubs,
   repoRoot,
   resolvePlugins,
-  staticCss,
 }: ShareRrConfigOptions) => {
   const define = sharedRendererDefine({ isElectron: false, isMobile: false });
   const { 'process.env': _processEnvFallback, ...ssrDefine } = define;
@@ -65,6 +61,44 @@ export const createShareRrConfig = ({
     'shiki/wasm': stub('shikiWasm.ts'),
     ...extraSsrStubs,
   };
+
+  // Artboards are private to signed-in projects, and their canvas frames need the
+  // main SPA's `virtual:canvas-runtime` plugin, which the Share build lacks.
+  const appOnlyStubs: Record<string, string> = {
+    '@/features/Artboard/Gallery/loader': stub('artboardLoader.ts'),
+  };
+
+  // A shared topic is read-only: it never runs a model or a builtin tool executor.
+  // These two modules carry the model runtime and every tool's executor stack, and
+  // with them a rebuild for most PRs. Matched by resolved file, because their
+  // importers mix alias and relative specifiers.
+  const sourceRoot = path.resolve(appRoot, '../../src');
+  const clientRuntimeStubs: Record<string, string> = {
+    [path.join(sourceRoot, 'services/chat/mecha/clientModelRuntime.ts')]:
+      stub('clientModelRuntime.ts'),
+    [path.join(sourceRoot, 'store/tool/slices/builtin/executors/index.ts')]:
+      stub('builtinToolExecutors.ts'),
+  };
+
+  const shareClientRuntimeStubs = (): Plugin => ({
+    applyToEnvironment: (environment) => environment.name === 'client',
+    enforce: 'pre',
+    name: 'share-client-runtime-stubs',
+    async resolveId(source, importer, options) {
+      if (!CLIENT_RUNTIME_SPECIFIER_RE.test(source)) return null;
+
+      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+      return (resolved && clientRuntimeStubs[resolved.id.split('?')[0]!]) ?? null;
+    },
+  });
+
+  const shareAppOnlyStubs = (): Plugin => ({
+    enforce: 'pre',
+    name: 'share-app-only-stubs',
+    resolveId(source) {
+      return appOnlyStubs[source];
+    },
+  });
 
   const shareSsrStubs = (): Plugin => ({
     applyToEnvironment: (environment) => environment.name === 'ssr',
@@ -163,41 +197,6 @@ export const createShareRrConfig = ({
     },
   });
 
-  const staticCssDevServe = (): Plugin => {
-    const cache = new Map<string, string>();
-    const serve = async (kind: 'antd' | 'themeVars') => {
-      if (!cache.has(kind)) {
-        const { buildAntdStaticCss, buildThemeVarsCss } = await import('@lobehub/ui/static-css');
-        cache.set(
-          kind,
-          kind === 'antd'
-            ? buildAntdStaticCss(staticCss.antd).css
-            : buildThemeVarsCss(staticCss.themeVars).css,
-        );
-      }
-      return cache.get(kind)!;
-    };
-
-    return {
-      apply: 'serve',
-      configureServer(server) {
-        server.middlewares.use(async (req, res, next) => {
-          const url = req.url ?? '';
-          const kind = /^\/assets\/antd-[a-f0-9]+\.css/.test(url)
-            ? ('antd' as const)
-            : /^\/assets\/theme-vars-[a-f0-9]+\.css/.test(url)
-              ? ('themeVars' as const)
-              : undefined;
-          if (!kind) return next();
-          res.setHeader('Content-Type', 'text/css; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.end(await serve(kind));
-        });
-      },
-      name: 'share-static-css-dev-serve',
-    };
-  };
-
   const proxyTarget = process.env.SHARE_API_PROXY || 'https://app.lobehub.com';
   const backendProxy = Object.fromEntries(
     ['/api', '/oidc', '/trpc', '/webapi'].map((prefix) => [
@@ -211,12 +210,15 @@ export const createShareRrConfig = ({
   return defineConfig({
     base: isDev ? '/' : process.env.VITE_CDN_BASE || '/',
     environments: {
-      client: { define },
-      ssr: { define: ssrDefine },
+      client: { build: sharedRendererClientBuild, define },
+      ssr: { define: ssrDefine, optimizeDeps: { exclude: [...stylexTokenModules] } },
     },
+    optimizeDeps: { exclude: [...stylexTokenModules] },
     plugins: [
       process.env.SHARE_CHUNK_REPORT ? ssrChunkReport() : undefined,
       process.env.SHARE_TRACE_MODULE ? ssrModuleTrace(process.env.SHARE_TRACE_MODULE) : undefined,
+      shareAppOnlyStubs(),
+      shareClientRuntimeStubs(),
       shareSsrStubs(),
       shareClientOnlyStub(),
       buildInputsManifest(),
@@ -224,8 +226,8 @@ export const createShareRrConfig = ({
       viteNodeModuleStub(),
       vitePlatformResolve('web'),
       cloudflare({ viteEnvironment: { name: 'ssr' } }),
-      lobeStaticCssPlugin({ antd: staticCss.antd, themeVars: staticCss.themeVars }),
-      staticCssDevServe(),
+      // Both environments render StyleX components; the client build emits the CSS.
+      stylexPlugin({ overlaySrcDirs: [path.join(repoRoot, 'src')] }),
       reactRouter(),
       ...lobeIconImports(),
       ...(resolvePlugins ?? []),

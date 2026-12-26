@@ -1,11 +1,11 @@
 import { GROUP_CHAT_TOPIC_URL } from '@lobechat/const';
 import type { ChatTopicStatus } from '@lobechat/types';
-import { type MenuProps } from '@lobehub/ui';
-import { Icon } from '@lobehub/ui';
-import { toast } from '@lobehub/ui/base-ui';
+import { type DropdownItem } from '@lobehub/ui';
+import { Icon, toast } from '@lobehub/ui';
 import {
   Archive,
   ArchiveRestore,
+  CopyPlus,
   ExternalLink,
   Hash,
   Link2,
@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next';
 import { useActiveWorkspaceSlug } from '@/business/client/hooks/useActiveWorkspaceSlug';
 import { isDesktop } from '@/const/version';
 import { confirmRemoveTopic } from '@/features/DeleteTopicConfirm';
+import { useFavoriteMenuItem } from '@/features/Favorites';
 import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
 import { buildWorkspaceAwarePath } from '@/features/Workspace/workspaceAwarePath';
 import { useAppOrigin } from '@/hooks/useAppOrigin';
@@ -29,18 +30,21 @@ import { useAgentGroupStore } from '@/store/agentGroup';
 import { useChatStore } from '@/store/chat';
 import { useElectronStore } from '@/store/electron';
 import { useGlobalStore } from '@/store/global';
+import { isMobileSurface } from '@/utils/mobileSurface';
 
 interface TopicItemDropdownMenuProps {
   id?: string;
   status?: ChatTopicStatus | null;
+  title: string;
   toggleEditing: (visible?: boolean) => void;
 }
 
 export const useTopicItemDropdownMenu = ({
   id,
   status,
+  title,
   toggleEditing,
-}: TopicItemDropdownMenuProps): (() => MenuProps['items']) => {
+}: TopicItemDropdownMenuProps): (() => DropdownItem[]) => {
   const { t } = useTranslation(['topic', 'common']);
 
   const navigate = useWorkspaceAwareNavigate();
@@ -52,6 +56,20 @@ export const useTopicItemDropdownMenu = ({
   const activeGroupId = useAgentGroupStore((s) => s.activeGroupId);
   const addTab = useElectronStore((s) => s.addTab);
   const appOrigin = useAppOrigin();
+  // A favorite adds the topic to the home sidebar's Favorites section. A topic
+  // still titled `...` is being named, so it waits for its real title.
+  const favoriteMenuItem = useFavoriteMenuItem(
+    id && activeGroupId
+      ? {
+          path: GROUP_CHAT_TOPIC_URL(activeGroupId, id),
+          snapshotReady: !!title && title !== '...',
+          targetId: id,
+          title,
+          type: 'topic',
+        }
+      : undefined,
+    { showHotkey: false },
+  );
 
   const [
     autoRenameTopicTitle,
@@ -72,6 +90,35 @@ export const useTopicItemDropdownMenu = ({
   return useCallback(() => {
     if (!id) return [];
 
+    const mobile = isMobileSurface();
+    const copyItems = [
+      {
+        icon: <Icon icon={Hash} />,
+        key: 'copySessionId',
+        label: mobile ? t('actions.copySessionId') : t('actions.copyMenu.topicId'),
+        onClick: () => {
+          navigator.clipboard.writeText(id);
+          toast.success(t('actions.copySessionIdSuccess'));
+        },
+        sfSymbol: 'number' as const,
+      },
+      {
+        icon: <Icon icon={Link2} />,
+        key: 'copyLink',
+        label: mobile ? t('actions.copyLink') : t('actions.copyMenu.link'),
+        onClick: () => {
+          if (!activeGroupId) return;
+          const url = `${appOrigin}${buildWorkspaceAwarePath(
+            GROUP_CHAT_TOPIC_URL(activeGroupId, id),
+            activeWorkspaceSlug,
+          )}`;
+          navigator.clipboard.writeText(url);
+          toast.success(t('actions.copyLinkSuccess'));
+        },
+        sfSymbol: 'link' as const,
+      },
+    ];
+
     return [
       {
         disabled: !canEditTopic,
@@ -87,6 +134,7 @@ export const useTopicItemDropdownMenu = ({
         },
         sfSymbol: isCompleted ? 'tray.and.arrow.up' : 'archivebox',
       },
+      ...(favoriteMenuItem ? [favoriteMenuItem] : []),
       {
         type: 'divider' as const,
       },
@@ -142,34 +190,26 @@ export const useTopicItemDropdownMenu = ({
             },
           ]
         : []),
-      {
-        icon: <Icon icon={Hash} />,
-        key: 'copySessionId',
-        label: t('actions.copySessionId'),
-        onClick: () => {
-          navigator.clipboard.writeText(id);
-          toast.success(t('actions.copySessionIdSuccess'));
-        },
-      },
-      {
-        icon: <Icon icon={Link2} />,
-        key: 'copyLink',
-        label: t('actions.copyLink'),
-        onClick: () => {
-          if (!activeGroupId) return;
-          const url = `${appOrigin}${GROUP_CHAT_TOPIC_URL(activeGroupId, id)}`;
-          navigator.clipboard.writeText(url);
-          toast.success(t('actions.copyLinkSuccess'));
-        },
-      },
+      ...(mobile
+        ? copyItems
+        : [
+            {
+              children: copyItems,
+              icon: <Icon icon={LucideCopy} />,
+              key: 'copy',
+              label: t('copy', { ns: 'common' }),
+              sfSymbol: 'doc.on.doc' as const,
+            },
+          ]),
       {
         disabled: !canCreateTopic,
-        icon: <Icon icon={LucideCopy} />,
+        icon: <Icon icon={CopyPlus} />,
         key: 'duplicate',
         label: t('actions.duplicate'),
         onClick: () => {
           duplicateTopic(id);
         },
+        sfSymbol: 'plus.square.on.square',
       },
       {
         type: 'divider' as const,
@@ -190,7 +230,7 @@ export const useTopicItemDropdownMenu = ({
         },
         sfSymbol: 'trash',
       },
-    ].filter(Boolean) as MenuProps['items'];
+    ].filter(Boolean) as DropdownItem[];
   }, [
     id,
     isCompleted,
@@ -201,6 +241,7 @@ export const useTopicItemDropdownMenu = ({
     appOrigin,
     autoRenameTopicTitle,
     duplicateTopic,
+    favoriteMenuItem,
     markTopicCompleted,
     unmarkTopicCompleted,
     removeTopic,

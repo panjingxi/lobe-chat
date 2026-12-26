@@ -53,6 +53,69 @@ describe('active conversation coordinate', () => {
     );
   });
 
+  it('resolves a project conversation route and keeps topic navigation in the project route', () => {
+    const coordinate = resolveActiveConversationCoordinate({
+      params: { projectId: 'prj_1', topicId: 'tpc_1' },
+      url: '/project/prj_1/topic/tpc_1?thread=thread-a',
+    });
+
+    expect(coordinate).toMatchObject({
+      isConversation: true,
+      projectBasePath: '/project/prj_1/topic',
+      projectId: 'prj_1',
+      threadId: 'thread-a',
+      topicId: 'tpc_1',
+    });
+    expect(buildActiveConversationUrl(coordinate, 'tpc_2', null)).toBe(
+      '/project/prj_1/topic/tpc_2',
+    );
+  });
+
+  it('keeps the workspace prefix in the project conversation base path', () => {
+    const coordinate = resolveActiveConversationCoordinate({
+      params: { projectId: 'prj_1', topicId: 'tpc_1' },
+      url: '/acme/project/prj_1/topic/tpc_1',
+    });
+
+    expect(coordinate.projectBasePath).toBe('/acme/project/prj_1/topic');
+    expect(buildActiveConversationUrl(coordinate, 'tpc_2', null)).toBe(
+      '/acme/project/prj_1/topic/tpc_2',
+    );
+  });
+
+  it('resolves the route root when the project slug is literally "project"', () => {
+    const coordinate = resolveActiveConversationCoordinate({
+      params: { projectId: 'project', topicId: 'tpc_1' },
+      url: '/project/project/topic/tpc_1',
+    });
+
+    expect(coordinate).toMatchObject({
+      isConversation: true,
+      projectBasePath: '/project/project/topic',
+      projectId: 'project',
+      topicId: 'tpc_1',
+    });
+    expect(buildActiveConversationUrl(coordinate, 'tpc_2', null)).toBe(
+      '/project/project/topic/tpc_2',
+    );
+  });
+
+  it('resolves a project conversation route without a topic id', () => {
+    const coordinate = resolveActiveConversationCoordinate({
+      params: { projectId: 'prj_1' },
+      url: '/project/prj_1/topic',
+    });
+    expect(coordinate).toMatchObject({
+      isConversation: true,
+      projectBasePath: '/project/prj_1/topic',
+      projectId: 'prj_1',
+      topicId: null,
+    });
+    expect(buildActiveConversationUrl(coordinate, 'tpc_2', null)).toBe(
+      '/project/prj_1/topic/tpc_2',
+    );
+  });
+
   it('keeps the resolved agent id on an agent subpage', () => {
     const coordinate = resolveActiveConversationCoordinate({
       params: { aid: 'friendly-name' },
@@ -92,10 +155,73 @@ describe('active conversation coordinate', () => {
   it('ignores non-agent routes even when another segment is named agent', () => {
     const coordinate = resolveActiveConversationCoordinate({
       params: {},
-      url: '/community/agent/example',
+      url: '/marketplace/agent/example',
     });
 
     expect(coordinate.routeAgentId).toBeUndefined();
+    expect(coordinate.isConversation).toBe(false);
+  });
+
+  it('resolves a standalone topic route with the agent the topic belongs to', () => {
+    const coordinate = resolveActiveConversationCoordinate({
+      params: { topicId: 'tpc_1' },
+      topicAgentId: 'agent-a',
+      url: '/team/topic/tpc_1?thread=thread-a',
+      workspaceSlug: 'team',
+    });
+
+    expect(coordinate).toMatchObject({
+      agentBasePath: '/team/agent/agent-a',
+      agentId: 'agent-a',
+      isConversation: true,
+      threadId: 'thread-a',
+      topicBasePath: '/team/topic',
+      topicId: 'tpc_1',
+    });
+    expect(coordinate.routeAgentId).toBeUndefined();
+    // Another topic stays on a topic page; a new conversation continues in the agent chat.
+    expect(buildActiveConversationUrl(coordinate, 'tpc_2', null)).toBe('/team/topic/tpc_2');
+    expect(buildActiveConversationUrl(coordinate, null, null)).toBe('/team/agent/agent-a');
+  });
+
+  it('keeps a standalone topic a conversation before its agent is known', () => {
+    const coordinate = resolveActiveConversationCoordinate({
+      params: { topicId: 'tpc_1' },
+      url: '/topic/tpc_1',
+    });
+
+    expect(coordinate).toMatchObject({
+      agentId: undefined,
+      isConversation: true,
+      topicBasePath: '/topic',
+      topicId: 'tpc_1',
+    });
+  });
+
+  it("resolves a Home send's draft from the agent its query names", () => {
+    const coordinate = resolveActiveConversationCoordinate({
+      params: {},
+      topicAgentId: 'agent-a',
+      url: '/team/topic?agent=agent-a',
+      workspaceSlug: 'team',
+    });
+
+    expect(coordinate).toMatchObject({
+      agentBasePath: '/team/agent/agent-a',
+      agentId: 'agent-a',
+      isConversation: true,
+      topicBasePath: '/team/topic',
+      topicId: null,
+    });
+    // The send's topic opens on the topic page, beside the Home sidebar.
+    expect(buildActiveConversationUrl(coordinate, 'tpc_1', null)).toBe(
+      '/team/topic/tpc_1?agent=agent-a',
+    );
+  });
+
+  it('does not read a bare /topic without an agent as a conversation', () => {
+    const coordinate = resolveActiveConversationCoordinate({ params: {}, url: '/topic' });
+
     expect(coordinate.isConversation).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import { merge } from '@/utils/merge';
 
@@ -10,21 +10,54 @@ import {
   MODEL_DETAIL_PANEL_EXPANDABLE_KEYS,
 } from '../initialState';
 import {
+  CHANNELS_HIDDEN_BY_DEFAULT,
   DEFAULT_SIDEBAR_ITEMS,
+  GENERATION_IN_MORE_BY_DEFAULT,
+  MEMORY_IN_MORE_BY_DEFAULT,
   readOverridableField,
   reorderSidebarItems,
   routeOverlayWrites,
+  setSidebarSectionHidden,
+  SIDEBAR_ACCORDION_KEYS,
+  SIDEBAR_RECENTS_LAST_MARKER,
   SIDEBAR_SPACER_ID,
+  SKILLS_IN_MORE_BY_DEFAULT,
   systemStatusSelectors,
 } from './systemStatus';
 
-// Mock version constants
-vi.mock('@/const/version', () => ({
-  isServerMode: false,
-  isUsePgliteDB: true,
-}));
+/** A list where every default-hidden entry has been shown again. */
+const SHOW_ALL_HIDDEN_SECTIONS = [
+  CHANNELS_HIDDEN_BY_DEFAULT,
+  GENERATION_IN_MORE_BY_DEFAULT,
+  SKILLS_IN_MORE_BY_DEFAULT,
+  MEMORY_IN_MORE_BY_DEFAULT,
+];
 
 describe('systemStatusSelectors', () => {
+  describe('agent view-all sections', () => {
+    it('starts the "In sidebar" section collapsed, even over a persisted earlier default', () => {
+      expect(systemStatusSelectors.agentListSidebarSectionCollapsed(initialState)).toBe(true);
+      // Earlier builds persisted `agentListSidebarSectionCollapsed: false` for everyone.
+      const persisted: GlobalState = merge(initialState, {
+        status: { agentListSidebarSectionCollapsed: false },
+      });
+      expect(systemStatusSelectors.agentListSidebarSectionCollapsed(persisted)).toBe(true);
+
+      const expanded: GlobalState = merge(initialState, {
+        status: { agentListSidebarSectionExpanded: true },
+      });
+      expect(systemStatusSelectors.agentListSidebarSectionCollapsed(expanded)).toBe(false);
+    });
+
+    it('starts the "Recommended agents" section expanded and remembers a collapse', () => {
+      expect(systemStatusSelectors.agentListRecommendedSectionCollapsed(initialState)).toBe(false);
+      const collapsed: GlobalState = merge(initialState, {
+        status: { agentListRecommendedSectionCollapsed: true },
+      });
+      expect(systemStatusSelectors.agentListRecommendedSectionCollapsed(collapsed)).toBe(true);
+    });
+  });
+
   describe('sessionGroupKeys', () => {
     it('should return expandSessionGroupKeys from status', () => {
       const s: GlobalState = merge(initialState, {
@@ -90,6 +123,15 @@ describe('systemStatusSelectors', () => {
       expect(systemStatusSelectors.portalWidth(noPortalWidth)).toBe(400);
     });
 
+    it('should show the working overview by default only while the right panel is closed', () => {
+      const at = (status: { showRightPanel?: boolean; showWorkingOverview?: boolean }) =>
+        systemStatusSelectors.showWorkingOverview(merge(initialState, { status }));
+
+      expect(at({ showRightPanel: false, showWorkingOverview: undefined })).toBe(true);
+      expect(at({ showRightPanel: true, showWorkingOverview: undefined })).toBe(false);
+      expect(at({ showRightPanel: true, showWorkingOverview: true })).toBe(true);
+    });
+
     it('should return workingSidebarWidth from status, defaulting to 360', () => {
       expect(
         systemStatusSelectors.workingSidebarWidth(
@@ -132,6 +174,19 @@ describe('systemStatusSelectors', () => {
           }),
         ),
       ).toBe(360);
+    });
+  });
+
+  describe('topicPageSize', () => {
+    it('defaults to 20', () => {
+      expect(systemStatusSelectors.topicPageSize(initialState)).toBe(20);
+    });
+
+    // A value above the server's `getTopics` cap failed every topic list
+    // request; earlier builds could persist one from the project sidebar.
+    it('clamps a persisted value above the server cap', () => {
+      const s: GlobalState = merge(initialState, { status: { topicPageSize: 140 } });
+      expect(systemStatusSelectors.topicPageSize(s)).toBe(100);
     });
   });
 
@@ -201,9 +256,41 @@ describe('systemStatusSelectors', () => {
     });
   });
 
+  describe('scheduledTaskViewMode', () => {
+    it('should open the scheduled tab on its list by default', () => {
+      expect(systemStatusSelectors.scheduledTaskViewMode(initialState)).toBe('list');
+    });
+
+    it('should ignore the pre-rename field that persisted the old calendar default', () => {
+      const s: GlobalState = {
+        ...initialState,
+        status: {
+          ...initialState.status,
+          scheduledTaskView: undefined,
+          ...({ scheduledTaskViewMode: 'calendar' } as object),
+        },
+      };
+
+      expect(systemStatusSelectors.scheduledTaskViewMode(s)).toBe('list');
+    });
+
+    it('should restore a picked calendar', () => {
+      const s: GlobalState = {
+        ...initialState,
+        status: { ...initialState.status, scheduledTaskView: 'calendar' },
+      };
+
+      expect(systemStatusSelectors.scheduledTaskViewMode(s)).toBe('calendar');
+    });
+  });
+
   describe('sidebarItems', () => {
     it('should return DEFAULT_SIDEBAR_ITEMS when no data is set', () => {
       expect(systemStatusSelectors.sidebarItems(null)(initialState)).toEqual(DEFAULT_SIDEBAR_ITEMS);
+      // Recents is the last section by default.
+      expect(DEFAULT_SIDEBAR_ITEMS.indexOf('recents')).toBe(
+        DEFAULT_SIDEBAR_ITEMS.indexOf(SIDEBAR_SPACER_ID) - 1,
+      );
     });
 
     it('should re-anchor the spacer immediately after the accordion block', () => {
@@ -224,24 +311,33 @@ describe('systemStatusSelectors', () => {
         status: { sidebarItems: stored },
       });
       expect(systemStatusSelectors.sidebarItems(null)(s)).toEqual([
-        'private',
-        'agent',
-        'recents',
+        // Defaults missing from a saved layout (here the newer `goals` and
+        // `favorites`) are backfilled; Projects join the block right above Agents.
+        'goals',
+        'skills',
+        'memories',
+        'favorites',
         'project',
+        'agent',
+        'channels',
+        'recents',
         SIDEBAR_SPACER_ID,
         'pages',
         'tasks',
         'image',
         'community',
         'resource',
-        'memory',
+        SIDEBAR_RECENTS_LAST_MARKER,
       ]);
     });
 
     it('should preserve a canonically-positioned spacer', () => {
       const stored = [
         'pages',
+        'goals',
         'project',
+        'dashboard',
+        'favorites',
         'recents',
         'private',
         'agent',
@@ -255,7 +351,28 @@ describe('systemStatusSelectors', () => {
       const s: GlobalState = merge(initialState, {
         status: { sidebarItems: stored },
       });
-      expect(systemStatusSelectors.sidebarItems(null)(s)).toEqual(stored);
+      // The former Private section is merged into Agents; Channels, saved
+      // before they joined the layout, keep their spot right below Agents.
+      // Projects, saved as a link, move into the block right above Agents.
+      // The sections then follow a former default, so Recents moves to the bottom.
+      expect(systemStatusSelectors.sidebarItems(null)(s)).toEqual([
+        'pages',
+        'goals',
+        'dashboard',
+        'skills',
+        'memories',
+        'favorites',
+        'project',
+        'agent',
+        'channels',
+        'recents',
+        SIDEBAR_SPACER_ID,
+        'image',
+        'tasks',
+        'community',
+        'resource',
+        SIDEBAR_RECENTS_LAST_MARKER,
+      ]);
     });
 
     it('should re-anchor the spacer when stored above the accordion', () => {
@@ -279,6 +396,28 @@ describe('systemStatusSelectors', () => {
       expect(systemStatusSelectors.sidebarItems(null)(s)).toEqual([
         'tasks',
         'pages',
+        'goals',
+        'resource',
+        'image',
+        'skills',
+        'memories',
+        'community',
+        'favorites',
+        'project',
+        'agent',
+        'channels',
+        'recents',
+        SIDEBAR_SPACER_ID,
+        SIDEBAR_RECENTS_LAST_MARKER,
+      ]);
+    });
+
+    it('should backfill favorites at the head of a saved accordion block', () => {
+      const stored = [
+        'tasks',
+        'goals',
+        'dashboard',
+        'resource',
         'recents',
         'project',
         'private',
@@ -286,9 +425,159 @@ describe('systemStatusSelectors', () => {
         SIDEBAR_SPACER_ID,
         'image',
         'community',
-        'resource',
         'memory',
+      ];
+      const s: GlobalState = merge(initialState, {
+        status: { sidebarItems: stored },
+      });
+      expect(systemStatusSelectors.sidebarItems(null)(s)).toEqual([
+        'tasks',
+        'goals',
+        'dashboard',
+        'resource',
+        // Untouched former bottom links move above the accordion.
+        'image',
+        'skills',
+        'memories',
+        'community',
+        'favorites',
+        // Projects saved inside the block keep their spot there; the block then
+        // follows a former default, so Recents moves to the bottom.
+        'project',
+        'agent',
+        'channels',
+        'recents',
+        SIDEBAR_SPACER_ID,
+        SIDEBAR_RECENTS_LAST_MARKER,
       ]);
+    });
+
+    it.each([
+      ['April', ['pages', 'recents', 'agent', 'community', 'resource', 'memory']],
+      [
+        'June',
+        [
+          'tasks',
+          'pages',
+          'recents',
+          'agent',
+          SIDEBAR_SPACER_ID,
+          'image',
+          'community',
+          'resource',
+          'memory',
+        ],
+      ],
+      [
+        'August',
+        [
+          'tasks',
+          'resource',
+          'recents',
+          'private',
+          'agent',
+          SIDEBAR_SPACER_ID,
+          'image',
+          'community',
+          'pages',
+          'memory',
+        ],
+      ],
+    ])('should move every link of the former %s default above the sections', (_, stored) => {
+      const items = systemStatusSelectors.sidebarItems(null)(
+        merge(initialState, { status: { sidebarItems: stored } }),
+      );
+      const firstSection = items.findIndex((key) => SIDEBAR_ACCORDION_KEYS.has(key));
+
+      expect(items.slice(items.indexOf(SIDEBAR_SPACER_ID) + 1)).toEqual([
+        SIDEBAR_RECENTS_LAST_MARKER,
+      ]);
+      // They land in default order, below the links that lead the list.
+      expect(items.indexOf('tasks')).toBeLessThan(items.indexOf('resource'));
+      expect(items.indexOf('resource')).toBeLessThan(items.indexOf('image'));
+      expect(items.indexOf('image')).toBeLessThan(items.indexOf('community'));
+      expect(items.indexOf('community')).toBeLessThan(firstSection);
+      // Projects are a section now, right above Agents.
+      expect(items.indexOf('project')).toBe(items.indexOf('agent') - 1);
+    });
+
+    it('should keep Generation and Plugins pinned at the bottom once saved that way', () => {
+      // A layout saved after the move no longer lists `memory`.
+      const stored = ['tasks', 'recents', 'agent', SIDEBAR_SPACER_ID, 'image', 'community'];
+      const items = systemStatusSelectors.sidebarItems(null)(
+        merge(initialState, { status: { sidebarItems: stored } }),
+      );
+      const spacerIdx = items.indexOf(SIDEBAR_SPACER_ID);
+      expect(items.slice(spacerIdx + 1)).toEqual([
+        'image',
+        'community',
+        SIDEBAR_RECENTS_LAST_MARKER,
+      ]);
+    });
+
+    it('should leave a hand-arranged bottom group in place and only drop Memory', () => {
+      const stored = ['recents', 'agent', SIDEBAR_SPACER_ID, 'tasks', 'image', 'memory'];
+      const items = systemStatusSelectors.sidebarItems(null)(
+        merge(initialState, { status: { sidebarItems: stored } }),
+      );
+      const spacerIdx = items.indexOf(SIDEBAR_SPACER_ID);
+      expect(items.slice(spacerIdx + 1)).toEqual(['tasks', 'image', SIDEBAR_RECENTS_LAST_MARKER]);
+      expect(items).not.toContain('memory');
+    });
+
+    it('should keep projects where the user placed them inside the accordion', () => {
+      const stored = [
+        'goals',
+        'favorites',
+        'project',
+        'recents',
+        'agent',
+        SIDEBAR_SPACER_ID,
+        'tasks',
+        'image',
+      ];
+      const s: GlobalState = merge(initialState, {
+        status: { sidebarItems: stored },
+      });
+      const items = systemStatusSelectors.sidebarItems(null)(s);
+      const spacerIdx = items.indexOf(SIDEBAR_SPACER_ID);
+      expect(items.slice(spacerIdx - 5, spacerIdx)).toEqual([
+        'favorites',
+        'project',
+        'recents',
+        'agent',
+        'channels',
+      ]);
+    });
+
+    it('should move projects saved outside the accordion into the block above Agents', () => {
+      const stored = [
+        'tasks',
+        'goals',
+        'dashboard',
+        'resource',
+        'favorites',
+        'recents',
+        'agent',
+        SIDEBAR_SPACER_ID,
+        'image',
+        'project',
+        'community',
+        'memory',
+      ];
+      const s: GlobalState = merge(initialState, {
+        status: { sidebarItems: stored },
+      });
+      const items = systemStatusSelectors.sidebarItems(null)(s);
+      const spacerIdx = items.indexOf(SIDEBAR_SPACER_ID);
+      expect(items.slice(spacerIdx - 5, spacerIdx)).toEqual([
+        'favorites',
+        'project',
+        'agent',
+        'channels',
+        'recents',
+      ]);
+      expect(items.filter((key) => key === 'project')).toHaveLength(1);
     });
 
     it('should slot missing top-group defaults before the accordion block', () => {
@@ -298,21 +587,41 @@ describe('systemStatusSelectors', () => {
       const items = systemStatusSelectors.sidebarItems(null)(s);
       const spacerIdx = items.indexOf(SIDEBAR_SPACER_ID);
       // every known key is present
-      expect(items).toContain('pages');
       expect(items).toContain('tasks');
       expect(items).toContain('community');
       expect(items).toContain('resource');
-      expect(items).toContain('memory');
-      // accordion block is flush against the spacer, in stored order
-      expect(items[spacerIdx - 3]).toBe('agent');
-      expect(items[spacerIdx - 2]).toBe('recents');
-      expect(items[spacerIdx - 1]).toBe('project');
+      expect(items).not.toContain('memory');
+      // accordion block is flush against the spacer, in stored order, with
+      // Channels kept right below Agents
+      expect(items.slice(spacerIdx - 4, spacerIdx)).toEqual([
+        'project',
+        'agent',
+        'channels',
+        'recents',
+      ]);
       // missing top-group defaults slot in just before the accordion
-      expect(items.indexOf('tasks')).toBeLessThan(spacerIdx - 3);
-      expect(items.indexOf('resource')).toBeLessThan(spacerIdx - 3);
-      // missing bottom-group defaults sit after the spacer
-      expect(items.indexOf('image')).toBeGreaterThan(spacerIdx);
-      expect(items.indexOf('pages')).toBeGreaterThan(spacerIdx);
+      expect(items.indexOf('tasks')).toBeLessThan(spacerIdx - 4);
+      expect(items.indexOf('project')).toBe(items.indexOf('agent') - 1);
+      expect(items.indexOf('resource')).toBeLessThan(spacerIdx - 4);
+      expect(items.indexOf('image')).toBeLessThan(spacerIdx - 4);
+      // Pages live in Docs now; the retired entry is not backfilled
+      expect(items).not.toContain('pages');
+    });
+
+    it('should keep Channels where the user moved them in the accordion block', () => {
+      const s: GlobalState = merge(initialState, {
+        status: { sidebarItems: ['channels', 'favorites', 'recents', 'agent', SIDEBAR_SPACER_ID] },
+      });
+      const items = systemStatusSelectors.sidebarItems(null)(s);
+      const spacerIdx = items.indexOf(SIDEBAR_SPACER_ID);
+      expect(items.slice(spacerIdx - 5, spacerIdx)).toEqual([
+        'channels',
+        'favorites',
+        'recents',
+        'project',
+        'agent',
+      ]);
+      expect(items.filter((key) => key === 'channels')).toHaveLength(1);
     });
 
     it('should migrate legacy `sidebarSectionOrder` accordion order into the default layout', () => {
@@ -320,20 +629,23 @@ describe('systemStatusSelectors', () => {
         status: { sidebarSectionOrder: ['agent', 'recents'] },
       });
       const items = systemStatusSelectors.sidebarItems(null)(s);
-      // accordion slot uses the user's legacy order; `private` (added after
+      // accordion slot uses the user's legacy order; `favorites` (added after
       // the legacy state was saved) is backfilled at the head of the block.
       expect(items).toEqual([
         'tasks',
+        'goals',
         'resource',
-        'private',
-        'agent',
-        'recents',
-        'project',
-        SIDEBAR_SPACER_ID,
         'image',
+        'skills',
+        'memories',
         'community',
-        'pages',
-        'memory',
+        'favorites',
+        'project',
+        'agent',
+        'channels',
+        'recents',
+        SIDEBAR_SPACER_ID,
+        SIDEBAR_RECENTS_LAST_MARKER,
       ]);
     });
 
@@ -342,32 +654,104 @@ describe('systemStatusSelectors', () => {
         status: { sidebarSectionOrder: ['recents', 'agent'] },
       });
       const items = systemStatusSelectors.sidebarItems(null)(s);
-      // `private` (new accordion entry not present in legacy state) is
-      // backfilled at the head of the block; recents/agent keep legacy order.
+      // recents/agent keep their legacy order.
       expect(items).toEqual([
         'tasks',
+        'goals',
         'resource',
-        'private',
+        'image',
+        'skills',
+        'memories',
+        'community',
+        'favorites',
         'recents',
         'project',
         'agent',
+        'channels',
         SIDEBAR_SPACER_ID,
-        'image',
-        'community',
-        'pages',
-        'memory',
+        SIDEBAR_RECENTS_LAST_MARKER,
       ]);
     });
 
     it('should prefer `sidebarItems` over legacy `sidebarSectionOrder` when both are set', () => {
       const s: GlobalState = merge(initialState, {
         status: {
-          sidebarItems: ['pages', 'recents', 'agent', 'community', 'resource', 'memory'],
+          sidebarItems: [
+            'pages',
+            'recents',
+            'agent',
+            'community',
+            'resource',
+            'memory',
+            SIDEBAR_RECENTS_LAST_MARKER,
+          ],
           sidebarSectionOrder: ['agent', 'recents'],
         },
       });
       const items = systemStatusSelectors.sidebarItems(null)(s);
       expect(items.indexOf('recents')).toBeLessThan(items.indexOf('agent'));
+    });
+
+    it.each([
+      ['before Projects', ['favorites', 'recents', 'project', 'agent', 'channels']],
+      ['below Agents', ['favorites', 'project', 'agent', 'recents', 'channels']],
+    ])('should move Recents saved %s by an earlier default to the bottom', (_, sections) => {
+      const s: GlobalState = merge(initialState, {
+        status: { sidebarItems: ['tasks', ...sections, SIDEBAR_SPACER_ID, 'image'] },
+      });
+      expect(systemStatusSelectors.sidebarItems(null)(s)).toEqual([
+        'tasks',
+        'goals',
+        'resource',
+        'skills',
+        'memories',
+        'community',
+        'favorites',
+        'project',
+        'agent',
+        'channels',
+        'recents',
+        SIDEBAR_SPACER_ID,
+        'image',
+        SIDEBAR_RECENTS_LAST_MARKER,
+      ]);
+    });
+
+    it('should keep Recents where the user put it once the layout carries the marker', () => {
+      // Saved after the move: Recents dragged back up by hand.
+      const stored = [
+        'tasks',
+        'favorites',
+        'recents',
+        'project',
+        'agent',
+        'channels',
+        SIDEBAR_SPACER_ID,
+        SIDEBAR_RECENTS_LAST_MARKER,
+      ];
+      const s: GlobalState = merge(initialState, { status: { sidebarItems: stored } });
+      const items = systemStatusSelectors.sidebarItems(null)(s);
+      expect(items.filter((key) => SIDEBAR_ACCORDION_KEYS.has(key))).toEqual([
+        'favorites',
+        'recents',
+        'project',
+        'agent',
+        'channels',
+      ]);
+    });
+
+    it('should keep a hand-arranged section order and only add the marker', () => {
+      const stored = ['recents', 'favorites', 'project', 'agent', 'channels', SIDEBAR_SPACER_ID];
+      const s: GlobalState = merge(initialState, { status: { sidebarItems: stored } });
+      const items = systemStatusSelectors.sidebarItems(null)(s);
+      expect(items.filter((key) => SIDEBAR_ACCORDION_KEYS.has(key))).toEqual([
+        'recents',
+        'favorites',
+        'project',
+        'agent',
+        'channels',
+      ]);
+      expect(items.at(-1)).toBe(SIDEBAR_RECENTS_LAST_MARKER);
     });
   });
 
@@ -564,9 +948,40 @@ describe('systemStatusSelectors', () => {
         ]);
       });
 
+      it('keeps the merged entry visible in a workspace if either old entry was visible', () => {
+        const workspaceHidden = (keys: string[]) =>
+          systemStatusSelectors.hiddenSidebarSections('ws-1')(
+            merge(initialState, { status: { workspace: { hiddenSidebarSections: keys } } }),
+          );
+        expect(workspaceHidden(['tasks'])).not.toContain('tasks');
+        expect(workspaceHidden(['tasks', 'goals'])).toContain('tasks');
+      });
+
+      it('keeps the merged personal entry visible if either old entry was visible', () => {
+        const personalHidden = (keys: string[]) =>
+          systemStatusSelectors.hiddenSidebarSections(null)(
+            merge(initialState, {
+              status: { hiddenSidebarSections: keys },
+            }),
+          );
+        expect(personalHidden(['tasks'])).not.toContain('tasks');
+        expect(personalHidden(['goals'])).not.toContain('tasks');
+        const hidden = setSidebarSectionHidden(['recents'], 'tasks', true);
+        expect(personalHidden(hidden)).toContain('tasks');
+        expect(setSidebarSectionHidden(hidden, 'tasks', false)).toEqual(['recents']);
+      });
+
       it('hiddenSidebarSections prefers overlay in workspace mode', () => {
         expect(systemStatusSelectors.hiddenSidebarSections('ws-1')(stateWithOverlay)).toEqual([
           'recents',
+          'channels',
+          CHANNELS_HIDDEN_BY_DEFAULT,
+          'image',
+          GENERATION_IN_MORE_BY_DEFAULT,
+          'skills',
+          SKILLS_IN_MORE_BY_DEFAULT,
+          'memories',
+          MEMORY_IN_MORE_BY_DEFAULT,
         ]);
       });
 
@@ -587,14 +1002,33 @@ describe('systemStatusSelectors', () => {
         const s: GlobalState = merge(initialState, {
           status: { hiddenSidebarSections: undefined, workspace: undefined },
         });
-        expect(systemStatusSelectors.hiddenSidebarSections('ws-1')(s)).toEqual(['recents']);
+        expect(systemStatusSelectors.hiddenSidebarSections('ws-1')(s)).toEqual([
+          'channels',
+          CHANNELS_HIDDEN_BY_DEFAULT,
+          'image',
+          GENERATION_IN_MORE_BY_DEFAULT,
+          'skills',
+          SKILLS_IN_MORE_BY_DEFAULT,
+          'memories',
+          MEMORY_IN_MORE_BY_DEFAULT,
+          'recents',
+        ]);
       });
 
-      it('keeps `recents` visible in personal mode by default', () => {
+      it('keeps `recents` visible in personal mode by default, with Channels hidden', () => {
         const s: GlobalState = merge(initialState, {
           status: { hiddenSidebarSections: undefined, workspace: undefined },
         });
-        expect(systemStatusSelectors.hiddenSidebarSections(null)(s)).toEqual([]);
+        expect(systemStatusSelectors.hiddenSidebarSections(null)(s)).toEqual([
+          'channels',
+          CHANNELS_HIDDEN_BY_DEFAULT,
+          'image',
+          GENERATION_IN_MORE_BY_DEFAULT,
+          'skills',
+          SKILLS_IN_MORE_BY_DEFAULT,
+          'memories',
+          MEMORY_IN_MORE_BY_DEFAULT,
+        ]);
       });
 
       it('layers workspace defaults on top of personal-mode hides when overlay is untouched', () => {
@@ -603,15 +1037,30 @@ describe('systemStatusSelectors', () => {
         });
         expect(systemStatusSelectors.hiddenSidebarSections('ws-1')(s)).toEqual([
           'pages',
+          'channels',
+          CHANNELS_HIDDEN_BY_DEFAULT,
+          'image',
+          GENERATION_IN_MORE_BY_DEFAULT,
+          'skills',
+          SKILLS_IN_MORE_BY_DEFAULT,
+          'memories',
+          MEMORY_IN_MORE_BY_DEFAULT,
           'recents',
         ]);
       });
 
       it('respects an explicit empty overlay as "show everything in this workspace"', () => {
         const s: GlobalState = merge(initialState, {
-          status: { hiddenSidebarSections: ['recents'], workspace: { hiddenSidebarSections: [] } },
+          status: {
+            hiddenSidebarSections: ['recents'],
+            workspace: {
+              hiddenSidebarSections: SHOW_ALL_HIDDEN_SECTIONS,
+            },
+          },
         });
-        expect(systemStatusSelectors.hiddenSidebarSections('ws-1')(s)).toEqual([]);
+        expect(systemStatusSelectors.hiddenSidebarSections('ws-1')(s)).toEqual(
+          SHOW_ALL_HIDDEN_SECTIONS,
+        );
       });
     });
 
@@ -669,6 +1118,36 @@ describe('systemStatusSelectors', () => {
     });
   });
 
+  describe('teamBoardAttentionCollapsed', () => {
+    // Open by default: a first-time viewer must see what needs attention.
+    it('reads as open when the viewer has never folded the list', () => {
+      const s: GlobalState = merge(initialState, { status: {} });
+
+      expect(systemStatusSelectors.teamBoardAttentionCollapsed(s)).toBe(false);
+    });
+
+    it('keeps the list folded once the viewer put it away', () => {
+      const s: GlobalState = merge(initialState, {
+        status: { teamBoardAttentionCollapsed: true },
+      });
+
+      expect(systemStatusSelectors.teamBoardAttentionCollapsed(s)).toBe(true);
+    });
+  });
+
+  describe('showDeviceGatewayIndicator', () => {
+    it('hides the title bar device gateway icon by default', () => {
+      expect(systemStatusSelectors.showDeviceGatewayIndicator(initialState)).toBe(false);
+      const legacy = merge(initialState, { status: { showDeviceGatewayIndicator: undefined } });
+      expect(systemStatusSelectors.showDeviceGatewayIndicator(legacy)).toBe(false);
+    });
+
+    it('shows it once the user turns it on', () => {
+      const s: GlobalState = merge(initialState, { status: { showDeviceGatewayIndicator: true } });
+      expect(systemStatusSelectors.showDeviceGatewayIndicator(s)).toBe(true);
+    });
+  });
+
   describe('homeGoalsCollapsed', () => {
     // The goals card opens by default: a first-time viewer must see the goals,
     // not an unexplained folded header.
@@ -682,6 +1161,19 @@ describe('systemStatusSelectors', () => {
       const s: GlobalState = merge(initialState, { status: { homeGoalsCollapsed: true } });
 
       expect(systemStatusSelectors.homeGoalsCollapsed(s)).toBe(true);
+    });
+  });
+
+  describe('projectOnboardingDismissed', () => {
+    it('is false until the card of that project is dismissed', () => {
+      const s: GlobalState = merge(initialState, {
+        status: { dismissedProjectOnboarding: { 'project-1': true } },
+      });
+      expect(systemStatusSelectors.projectOnboardingDismissed('project-1')(s)).toBe(true);
+      expect(systemStatusSelectors.projectOnboardingDismissed('project-2')(s)).toBe(false);
+      expect(systemStatusSelectors.projectOnboardingDismissed('project-2')(initialState)).toBe(
+        false,
+      );
     });
   });
 });

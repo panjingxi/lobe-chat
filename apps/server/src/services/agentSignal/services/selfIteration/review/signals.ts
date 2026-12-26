@@ -71,15 +71,8 @@ export const deriveSelfReviewSignals = (
       type: 'tool_usage' as const,
     };
 
-    if (tool.totalCount >= 3) {
-      signals.push({
-        evidenceRefs: tool.messageIds.slice(0, 5).map((id) => ({ id, type: 'message' })),
-        features: [toolFeature, ...feedbackFeatures],
-        kind: 'frequent_tool_workflow',
-        strength: 'weak',
-      });
-    }
-
+    // How often one tool ran is not a signal: `runCommand` in five topics says nothing about
+    // whether they did the same job. Repeated jobs are found by `SkillCaptureService`.
     if (tool.failedCount >= 2) {
       signals.push({
         evidenceRefs: tool.messageIds.slice(0, 5).map((id) => ({ id, type: 'message' })),
@@ -88,6 +81,41 @@ export const deriveSelfReviewSignals = (
         strength: feedbackFeatures.length > 0 ? 'strong' : 'medium',
       });
     }
+  }
+
+  const correctionTopics = (input.topics ?? []).filter(
+    (topic) => (topic.correctionCount ?? 0) > 0 || topic.hasCorrection,
+  );
+  if (correctionTopics.length >= 2) {
+    signals.push({
+      evidenceRefs: correctionTopics.slice(0, 5).flatMap((topic) => topic.evidenceRefs.slice(0, 2)),
+      features: correctionTopics.slice(0, 5).map((topic) => ({
+        correctionCount: topic.correctionCount ?? 1,
+        hasCorrection: true,
+        messageCount: topic.messageCount ?? 0,
+        topicId: topic.id,
+        type: 'topic_signal' as const,
+      })),
+      kind: 'repeated_user_correction',
+      strength: correctionTopics.length >= 3 ? 'strong' : 'medium',
+    });
+  }
+
+  for (const group of input.receiptActivity.duplicateGroups.filter((item) => item.count >= 2)) {
+    signals.push({
+      evidenceRefs: group.receiptIds.slice(0, 5).map((id) => ({ id, type: 'receipt' })),
+      features: [
+        {
+          appliedCount: input.receiptActivity.appliedCount,
+          dedupedCount: group.count,
+          failedCount: input.receiptActivity.failedCount,
+          pendingProposalCount: input.receiptActivity.pendingProposalCount,
+          type: 'receipt_history',
+        },
+      ],
+      kind: 'recurring_review_idea',
+      strength: group.count >= 3 ? 'strong' : 'medium',
+    });
   }
 
   if (input.documentActivity.skillBucket.length > 0) {

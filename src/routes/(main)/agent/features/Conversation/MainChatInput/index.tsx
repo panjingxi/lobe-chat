@@ -4,16 +4,15 @@ import { memo, useMemo } from 'react';
 
 import { type ActionKeys } from '@/features/ChatInput';
 import { ChatInput } from '@/features/Conversation';
+import { useWakeManagedDeviceOnTyping } from '@/features/Conversation/hooks/useConversationManagedDevice';
 import { contextSelectors, useConversationStore } from '@/features/Conversation/store';
 import { useModelSupportImageOutput } from '@/hooks/useModelSupportImageOutput';
 import { useAgentStore } from '@/store/agent';
 import { agentByIdSelectors } from '@/store/agent/selectors';
 import { useChatStore } from '@/store/chat';
-import { useUserStore } from '@/store/user';
-import { userGeneralSettingsSelectors } from '@/store/user/selectors';
+import { messageMapKey } from '@/store/chat/utils/messageMapKey';
 
 import AgentConfigError from './AgentConfigError';
-import { useSendMenuItems } from './useSendMenuItems';
 
 const contextWindowRightActions: ActionKeys[] = ['model', 'voiceMessage', 'contextWindow'];
 const promptTransformRightActions: ActionKeys[] = [
@@ -22,6 +21,7 @@ const promptTransformRightActions: ActionKeys[] = [
   'voiceMessage',
   'contextWindow',
 ];
+const sendButtonProps = { shape: 'round' } as const;
 
 /**
  * MainChatInput
@@ -32,10 +32,14 @@ const promptTransformRightActions: ActionKeys[] = [
  * Only adds MessageFromUrl for desktop mode.
  */
 const MainChatInput = memo(() => {
-  const isDevMode = useUserStore((s) => userGeneralSettingsSelectors.config(s).isDevMode);
-  const sendMenuItems = useSendMenuItems();
-
   const agentId = useConversationStore(contextSelectors.agentId);
+  const [topicId, inputMessage, context] = useConversationStore((s) => [
+    s.context.topicId ?? null,
+    s.inputMessage,
+    s.context,
+  ]);
+  const contextKey = useMemo(() => messageMapKey(context), [context]);
+  useWakeManagedDeviceOnTyping({ agentId, contextKey, inputMessage, topicId });
   const model = useAgentStore(agentByIdSelectors.getAgentModelById(agentId));
   const provider = useAgentStore(agentByIdSelectors.getAgentModelProviderById(agentId));
   const isAgentConfigLoading = useAgentStore(agentByIdSelectors.isAgentConfigLoadingById(agentId));
@@ -56,9 +60,7 @@ const MainChatInput = memo(() => {
         isConfigLoading={isAgentConfigLoading}
         leftActions={leftActions}
         rightActions={rightActions}
-        {...(isDevMode
-          ? { sendMenu: { items: sendMenuItems } }
-          : { sendButtonProps: { shape: 'round' } })}
+        sendButtonProps={sendButtonProps}
         onEditorReady={(instance) => {
           // Sync to global ChatStore for compatibility with other features
           useChatStore.setState({ mainInputEditor: instance });

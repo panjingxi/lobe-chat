@@ -3,14 +3,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { MAX_UPLOAD_FILE_SIZE, UPLOAD_FILE_SIZE_LIMIT_ERROR_MESSAGE } from '@lobechat/const';
+import type { FileUploadRef } from '@lobechat/types';
 import { resolveMimeType } from '@lobechat/utils/mimeType';
 
 import type { TrpcClient } from '../api/client';
 import { rasterDimensions } from './rasterDimensions';
 
 export interface UploadLocalFileOptions {
+  /** Agent whose run uploads the file on purpose; the file becomes as visible as that agent. */
+  conversationAgentId?: string;
   knowledgeBaseId?: string;
   parentId?: string;
+  /** What the upload belongs to; without one it counts as library material and is listed there. */
+  ref?: FileUploadRef;
+  /** File source stored on the record, e.g. `tool-result` for a run's own output. */
+  source?: string;
 }
 
 export interface UploadFileBufferInput {
@@ -21,6 +28,16 @@ export interface UploadFileBufferInput {
   /** MIME type sent as the S3 `Content-Type` and stored on the record. */
   fileType: string;
 }
+
+/**
+ * fetch takes a view of a growable SharedArrayBuffer for a string and sends its UTF-8 text, which
+ * the pre-signed PUT then refuses (403). sharp's WebAssembly build, the one the desktop app's `lh`
+ * can load, hands back exactly such views over its memory, so those bytes are copied out first.
+ */
+const putBody = (buffer: Buffer): Uint8Array<ArrayBuffer> =>
+  buffer.buffer instanceof SharedArrayBuffer
+    ? new Uint8Array(buffer)
+    : (buffer as Uint8Array<ArrayBuffer>);
 
 /**
  * Upload an in-memory buffer to S3 via a pre-signed URL and create the file
@@ -50,44 +67,71 @@ export const uploadFileBuffer = async (
   };
 
   let pathname: string;
+  let reservedPathname: string | undefined;
   if (existing?.isExist && existing.url) {
     pathname = existing.url;
   } else {
     // 2. Get a pre-signed upload URL and PUT the bytes to S3
     pathname = ext ? `files/${date}/${hash}.${ext}` : `files/${date}/${hash}`;
-    const presigned = await client.upload.createS3PreSignedUrl.mutate({
-      pathname,
-      size: buffer.length,
-    });
+    reservedPathname = pathname;
+    try {
+      const presigned = await client.upload.createS3PreSignedUrl.mutate({
+        pathname,
+        size: buffer.length,
+      });
 
-    const presignedUrl = typeof presigned === 'string' ? presigned : (presigned as any).url;
-    const uploadRes = await fetch(presignedUrl, {
-      body: buffer,
-      headers: { 'Content-Type': fileType },
-      method: 'PUT',
-    });
-    if (!uploadRes.ok) {
-      throw new Error(`Upload failed: ${uploadRes.status} ${uploadRes.statusText}`);
+      const presignedUrl = typeof presigned === 'string' ? presigned : (presigned as any).url;
+      const uploadRes = await fetch(presignedUrl, {
+        body: putBody(buffer),
+        headers: { 'Content-Type': fileType },
+        method: 'PUT',
+      }).catch((error: unknown) => {
+        // undici only says "fetch failed"; the socket-level cause is what
+        // tells a reset/timeout apart from a DNS or proxy problem.
+        const cause = (error as { cause?: { code?: string; message?: string } })?.cause;
+        const detail = cause?.code || cause?.message;
+        throw new Error(
+          `Upload to storage failed: ${(error as Error)?.message ?? String(error)}${detail ? ` (${detail})` : ''}`,
+        );
+      });
+      if (!uploadRes.ok) {
+        throw new Error(`Upload failed: ${uploadRes.status} ${uploadRes.statusText}`);
+      }
+    } catch (error) {
+      await client.upload.abortS3Upload.mutate({ pathname }).catch(() => undefined);
+      throw error;
     }
   }
 
   // 3. Create the file record
-  return await client.file.createFile.mutate({
-    fileType,
-    hash,
-    knowledgeBaseId: options.knowledgeBaseId,
-    metadata: {
-      date,
-      dirname: '',
-      filename: fileName,
-      path: pathname,
-      ...dimensions,
-    },
-    name: fileName,
-    parentId: options.parentId,
-    size: buffer.length,
-    url: pathname,
-  });
+  try {
+    return await client.file.createFile.mutate({
+      conversationAgentId: options.conversationAgentId,
+      fileType,
+      hash,
+      knowledgeBaseId: options.knowledgeBaseId,
+      metadata: {
+        date,
+        dirname: '',
+        filename: fileName,
+        path: pathname,
+        ...dimensions,
+      },
+      name: fileName,
+      parentId: options.parentId,
+      ref: options.ref,
+      size: buffer.length,
+      source: options.source,
+      url: pathname,
+    });
+  } catch (error) {
+    if (reservedPathname) {
+      await client.upload.abortS3Upload
+        .mutate({ pathname: reservedPathname })
+        .catch(() => undefined);
+    }
+    throw error;
+  }
 };
 
 /**

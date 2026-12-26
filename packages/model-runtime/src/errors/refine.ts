@@ -25,6 +25,7 @@ import { matchErrorPattern } from './match';
  */
 const PATTERN_REFINABLE_CODES = new Set<string>([
   AgentRuntimeErrorType.AgentRuntimeError,
+  AgentRuntimeErrorType.HeteroAgentRuntimeError,
   AgentRuntimeErrorType.ProviderBizError,
   AgentRuntimeErrorType.UpstreamHttpError,
   String(ChatErrorType.InternalServerError),
@@ -48,9 +49,10 @@ const STATUS_REFINABLE_CODES = new Set<string>([AgentRuntimeErrorType.ProviderBi
  */
 const codeFromHttpStatus = (status: number | undefined): ILobeAgentRuntimeErrorType | undefined => {
   if (!status) return undefined;
-  // 429 / 402 have unambiguous semantics worth special-casing.
+  // These statuses have unambiguous semantics worth special-casing.
   if (status === 429) return AgentRuntimeErrorType.RateLimitExceeded;
   if (status === 402) return AgentRuntimeErrorType.InsufficientQuota;
+  if (status === 413) return AgentRuntimeErrorType.RequestBodyTooLarge;
   if (status >= 500 && status <= 599) return AgentRuntimeErrorType.ProviderServiceUnavailable;
   // Any other client error with no usable message → the bare-HTTP bucket.
   if (status >= 400 && status <= 499) return AgentRuntimeErrorType.UpstreamHttpError;
@@ -98,7 +100,11 @@ export const refineErrorCode = (
   if (!errorType || !PATTERN_REFINABLE_CODES.has(errorType)) return undefined;
 
   const matched = matchErrorPattern({ errorType, message, provider });
-  if (matched && matched.code !== errorType) return matched.code;
+  // The generic bucket says less than the dedicated type a CLI failure already has.
+  const demotesCliError =
+    errorType === AgentRuntimeErrorType.HeteroAgentRuntimeError &&
+    matched?.code === AgentRuntimeErrorType.AgentRuntimeError;
+  if (matched && matched.code !== errorType && !demotesCliError) return matched.code;
 
   if (STATUS_REFINABLE_CODES.has(errorType)) {
     const byStatus = codeFromHttpStatus(httpStatus ?? leadingStatusFromMessage(message));

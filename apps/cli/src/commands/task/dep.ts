@@ -24,7 +24,8 @@ export function registerDepCommands(task: Command) {
     });
 
   dep
-    .command('rm <taskId> <dependsOnId>')
+    .command('remove <taskId> <dependsOnId>')
+    .alias('rm')
     .description('Remove dependency')
     .action(async (taskId: string, dependsOnId: string) => {
       const client = await getTrpcClient();
@@ -50,7 +51,12 @@ export function registerDepCommands(task: Command) {
         return;
       }
 
-      const rows = result.data.map((d: any) => [d.type, d.dependsOnId, timeAgo(d.createdAt)]);
-      printTable(rows, ['TYPE', 'DEPENDS ON', 'CREATED']);
+      const rows = result.data.map((d: any) => [
+        d.type,
+        d.dependsOnIdentifier ?? d.dependsOnId,
+        d.dependsOnId,
+        timeAgo(d.createdAt),
+      ]);
+      printTable(rows, ['TYPE', 'DEPENDS ON', 'ID', 'CREATED']);
     });
 }

@@ -18,7 +18,7 @@ import { TopicModel } from '@/database/models/topic';
 import {
   UserMemoryActivityModel,
   UserMemoryContextModel,
-  UserMemoryExperienceModel,
+  UserMemoryContextStoryModel,
   UserMemoryIdentityModel,
   UserMemoryModel,
   UserMemoryPreferenceModel,
@@ -37,6 +37,7 @@ import {
   MemoryExtractionWorkflowService,
   normalizeMemoryExtractionPayload,
 } from '@/server/services/memory/userMemory/extract';
+import { PersonaDocumentService } from '@/server/services/memory/userMemory/persona/document';
 
 const userMemoryProcedure = wsCompatProcedure.use(serverDatabase).use(async (opts) => {
   const { ctx } = opts;
@@ -47,8 +48,9 @@ const userMemoryProcedure = wsCompatProcedure.use(serverDatabase).use(async (opt
       activityModel: new UserMemoryActivityModel(ctx.serverDB, ctx.userId),
       asyncTaskModel: new AsyncTaskModel(ctx.serverDB, ctx.userId, wsId),
       contextModel: new UserMemoryContextModel(ctx.serverDB, ctx.userId),
-      experienceModel: new UserMemoryExperienceModel(ctx.serverDB, ctx.userId),
+      contextStoryModel: new UserMemoryContextStoryModel(ctx.serverDB, ctx.userId),
       identityModel: new UserMemoryIdentityModel(ctx.serverDB, ctx.userId),
+      personaDocumentService: new PersonaDocumentService(ctx.serverDB, ctx.userId),
       personaModel: new UserPersonaModel(ctx.serverDB, ctx.userId),
       preferenceModel: new UserMemoryPreferenceModel(ctx.serverDB, ctx.userId),
       topicModel: new TopicModel(ctx.serverDB, ctx.userId, wsId),
@@ -61,7 +63,7 @@ const personalUserMemoryProcedure = userMemoryProcedure.use(async ({ ctx, next }
   if (ctx.workspaceId) {
     throw new TRPCError({
       code: 'FORBIDDEN',
-      message: 'Persona versions are available only in personal scope',
+      message: 'Persona is available only in personal scope',
     });
   }
   return next();
@@ -118,6 +120,16 @@ export const userMemoryRouter = router({
       return ctx.activityModel.delete(input.id);
     }),
 
+  /**
+   * Delete the caller's persona without changing their memory entries.
+   * Triggering workflow: PersonaHeader confirmation -> memoryCRUDService.deletePersona
+   * -> userMemory.deletePersona -> UserPersonaModel.deletePersona.
+   */
+  deletePersona: personalUserMemoryWriteProcedure.mutation(async ({ ctx }) => {
+    await ctx.personaModel.deletePersona();
+    return { success: true };
+  }),
+
   deleteAll: userMemoryWriteProcedure.mutation(async ({ ctx }) => {
     await ctx.userMemoryModel.deleteAll();
     await ctx.personaModel.deletePersona();
@@ -136,13 +148,6 @@ export const userMemoryRouter = router({
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
       return ctx.contextModel.delete(input.id);
-    }),
-
-  // ============ Experience CRUD ============
-  deleteExperience: userMemoryWriteProcedure
-    .input(z.object({ id: z.string() }))
-    .mutation(async ({ ctx, input }) => {
-      return ctx.experienceModel.delete(input.id);
     }),
 
   deleteIdentity: userMemoryWriteProcedure
@@ -166,9 +171,17 @@ export const userMemoryRouter = router({
     return ctx.userMemoryModel.searchContexts({});
   }),
 
-  getExperiences: userMemoryProcedure.query(async ({ ctx }) => {
-    return ctx.userMemoryModel.searchExperiences({});
+  /** Consolidated contexts as story cards, plus how many legacy contexts are left over. */
+  getContextStories: userMemoryProcedure.query(async ({ ctx }) => {
+    return ctx.contextStoryModel.listStories();
   }),
+
+  /** One consolidated context with its dossiers and evidence; null when it is not a story. */
+  getContextStory: userMemoryProcedure
+    .input(z.object({ id: z.string() }))
+    .query(async ({ ctx, input }) => {
+      return ctx.contextStoryModel.getStory(input.id);
+    }),
 
   getIdentities: userMemoryProcedure.query(async ({ ctx }) => {
     return ctx.userMemoryModel.getAllIdentities();
@@ -229,18 +242,22 @@ export const userMemoryRouter = router({
 
   // ============ Persona ============
   getPersona: userMemoryProcedure.query(async ({ ctx }) => {
-    const latest = await ctx.personaModel.getLatestPersonaDocument();
+    const latest = !ctx.workspaceId
+      ? ((await ctx.personaDocumentService.ensureBackingDocument())?.persona ??
+        (await ctx.personaModel.getLatestPersonaDocument()))
+      : await ctx.personaModel.getLatestPersonaDocument();
 
     if (!latest) return null;
 
     return {
       content: latest.persona ?? '',
+      documentId: latest.documentId ?? null,
       summary: latest.tagline ?? '',
     };
   }),
 
   listPersonaVersions: personalUserMemoryProcedure.query(async ({ ctx }) => {
-    return ctx.personaModel.listVersions();
+    return ctx.personaDocumentService.listVersions();
   }),
 
   getPreferences: userMemoryProcedure.query(async ({ ctx }) => {
@@ -361,7 +378,7 @@ export const userMemoryRouter = router({
     .input(z.object({ historyId: z.string().trim().min(1).max(255) }).strict())
     .mutation(async ({ ctx, input }) => {
       try {
-        const { document } = await ctx.personaModel.restoreVersion(input.historyId);
+        const { document } = await ctx.personaDocumentService.restoreVersion(input.historyId);
         return { historyId: input.historyId, personaVersion: document.version };
       } catch (error) {
         if (error instanceof UserPersonaVersionNotFoundError) {
@@ -405,21 +422,6 @@ export const userMemoryRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       return ctx.contextModel.update(input.id, input.data);
-    }),
-
-  updateExperience: userMemoryWriteProcedure
-    .input(
-      z.object({
-        data: z.object({
-          action: z.string().optional(),
-          keyLearning: z.string().optional(),
-          situation: z.string().optional(),
-        }),
-        id: z.string(),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      return ctx.experienceModel.update(input.id, input.data);
     }),
 
   updateIdentity: userMemoryWriteProcedure

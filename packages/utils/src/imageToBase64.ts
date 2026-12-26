@@ -1,6 +1,10 @@
+import { DEFAULT_REMOTE_BINARY_MAX_BYTES } from '@lobechat/const/largeAllocation';
 import { Buffer } from 'buffer.js';
 
 import { resolveMimeTypeFromBytes } from './imageMimeType';
+import { readBlobWithLimit } from './readBlobWithLimit';
+
+export { readBlobWithLimit } from './readBlobWithLimit';
 
 export const imageToBase64 = ({
   size,
@@ -41,51 +45,13 @@ export const imageToBase64 = ({
 };
 
 export interface ImageUrlToBase64Options {
-  /** Abort the download once the response exceeds this many bytes. */
+  /**
+   * Abort the download once the response exceeds this many bytes. Defaults to
+   * DEFAULT_REMOTE_BINARY_MAX_BYTES (100 MiB): the file, its ArrayBuffer and a
+   * base64 string 4/3 its size are all held in memory at once.
+   */
   maxBytes?: number;
 }
-
-const sizeLimitError = (maxBytes: number) =>
-  new RangeError(`Remote binary exceeds the ${maxBytes}-byte download limit`);
-
-const readBlobWithLimit = async (response: Response, maxBytes: number): Promise<Blob> => {
-  const declaredLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-    await response.body?.cancel().catch(() => {});
-    throw sizeLimitError(maxBytes);
-  }
-
-  if (!response.body) {
-    const blob = await response.blob();
-    if (blob.size > maxBytes) throw sizeLimitError(maxBytes);
-    return blob;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let receivedBytes = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    receivedBytes += value.byteLength;
-    if (receivedBytes > maxBytes) {
-      await reader.cancel();
-      throw sizeLimitError(maxBytes);
-    }
-    chunks.push(value);
-  }
-
-  const bytes = new Uint8Array(receivedBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return new Blob([bytes], { type: response.headers.get('content-type') || '' });
-};
 
 /**
  * Convert image URL to base64
@@ -98,14 +64,13 @@ export const imageUrlToBase64 = async (
   try {
     const isServer = typeof window === 'undefined';
 
+    const maxBytes = options.maxBytes ?? DEFAULT_REMOTE_BINARY_MAX_BYTES;
     // Use SSRF-safe fetch on server-side to prevent SSRF attacks
     const res = isServer
       ? await import('@lobechat/ssrf-safe-fetch').then((m) => m.ssrfSafeFetch(imageUrl))
       : await fetch(imageUrl);
 
-    const blob = options.maxBytes
-      ? await readBlobWithLimit(res, options.maxBytes)
-      : await res.blob();
+    const blob = await readBlobWithLimit(res, maxBytes, 'imageUrlToBase64');
     const arrayBuffer = await blob.arrayBuffer();
     const mimeType = await resolveMimeTypeFromBytes(blob.type, arrayBuffer);
 

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "exclude": [
+    "node_modules",
+    "apps/desktop/**",
+    "apps/mobile/**",
+    "apps/share/**",
+    "apps/workbench/**",
+    "tmp",
+    "temp",
+    ".temp",
+    "e2e/**",
+    "knip.ts",
+    "packages/alint/fixtures/**",
+    "packages/*/alint/fixtures/**",
+    "apps/server/src/routers/lambda/aiAgent/hetero.control.integration.test.ts"
+  ],
+  "extends": "./tsconfig.json",
+  "references": [
+    {
+      "path": "./apps/desktop"
+    }
+  ]
+}

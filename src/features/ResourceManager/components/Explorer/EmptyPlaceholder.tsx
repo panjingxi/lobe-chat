@@ -1,7 +1,14 @@
-import { Center, FileTypeIcon, Flexbox, Icon } from '@lobehub/ui';
-import { Button, Text } from '@lobehub/ui/base-ui';
-import { Upload } from 'antd';
-import { createStaticStyles, cssVar } from 'antd-style';
+import {
+  Button,
+  Center,
+  createStaticStyles,
+  cssVar,
+  FileTypeIcon,
+  Flexbox,
+  Icon,
+  Text,
+  Upload,
+} from '@lobehub/ui';
 import { ArrowUpIcon, PlusIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -9,9 +16,13 @@ import { useCreateNewModal } from '@/features/LibraryModal';
 import { useCurrentFolderId } from '@/features/ResourceManager/hooks/useCurrentFolderId';
 import { useTopLevelFileUpload } from '@/features/ResourceManager/hooks/useTopLevelFileUpload';
 import { useResourceManagerStore } from '@/features/ResourceManager/store';
-import { getResourceSourceFilter } from '@/features/ResourceManager/store/selectors';
+import {
+  getResourceSourceFilter,
+  hasCreatorFilter,
+} from '@/features/ResourceManager/store/selectors';
 import { usePermission } from '@/hooks/usePermission';
 import { useFileStore } from '@/store/file';
+import { densityVars } from '@/styles/densityVars';
 import { ResourceSourceFilter } from '@/types/files';
 
 const ICON_SIZE = 80;
@@ -19,7 +30,7 @@ const ICON_SIZE = 80;
 const styles = createStaticStyles(({ css, cssVar }) => ({
   actionTitle: css`
     margin-block-start: 12px;
-    font-size: 16px;
+    font-size: ${densityVars.pageTitleFontSize};
     color: ${cssVar.colorTextSecondary};
   `,
   card: css`
@@ -67,7 +78,7 @@ const styles = createStaticStyles(({ css, cssVar }) => ({
 }));
 
 const EmptyPlaceholder = () => {
-  const { t } = useTranslation('components');
+  const { t } = useTranslation(['components', 'file']);
 
   const pushDockFileList = useFileStore((s) => s.pushDockFileList);
   const uploadTopLevel = useTopLevelFileUpload();
@@ -77,10 +88,27 @@ const EmptyPlaceholder = () => {
     getResourceSourceFilter(s),
     s.setSourceFilter,
   ]);
+  const [isCreatorFiltered, setCreatorFilter] = useResourceManagerStore((s) => [
+    hasCreatorFilter(s),
+    s.setCreatorFilter,
+  ]);
   const currentFolderId = useCurrentFolderId();
 
   const { open } = useCreateNewModal();
   const { allowed: canCreate } = usePermission('create_content');
+
+  // The header that holds the creator filter is gone with the rows, so this is
+  // the only way back to them.
+  if (isCreatorFiltered) {
+    return (
+      <Center gap={12} height={'100%'} style={{ paddingBottom: 100 }} width={'100%'}>
+        <Text as={'h4'}>{t('creator.filter.empty', { ns: 'file' })}</Text>
+        <Button size={'small'} onClick={() => setCreatorFilter({})}>
+          {t('creator.filter.clear', { ns: 'file' })}
+        </Button>
+      </Center>
+    );
+  }
 
   // A narrowed source can empty a category that is not actually empty — the
   // images view opens on generated output, so a library of uploads would
@@ -111,7 +139,8 @@ const EmptyPlaceholder = () => {
         <Text as={'h4'}>{t('FileManager.emptyStatus.title')}</Text>
         <Text type={'secondary'}>{t('FileManager.emptyStatus.or')}</Text>
       </Flexbox>
-      <Flexbox horizontal gap={12}>
+      {/* Wraps so the three 200px cards stack on a phone instead of clipping. */}
+      <Flexbox horizontal gap={12} justify={'center'} paddingInline={16} wrap={'wrap'}>
         {!libraryId && (
           <Flexbox
             className={styles.card}
@@ -133,14 +162,7 @@ const EmptyPlaceholder = () => {
             />
           </Flexbox>
         )}
-        <Upload
-          multiple={true}
-          showUploadList={false}
-          beforeUpload={async (file) => {
-            await uploadTopLevel([file]);
-            return false;
-          }}
-        >
+        <Upload multiple={true} onFiles={(files) => void uploadTopLevel(files)}>
           <Flexbox className={styles.card} padding={16}>
             <span className={styles.actionTitle}>{t('FileManager.emptyStatus.actions.file')}</span>
             <div className={styles.glow} style={{ background: cssVar.gold }} />
@@ -155,14 +177,11 @@ const EmptyPlaceholder = () => {
         <Upload
           directory
           multiple={true}
-          showUploadList={false}
-          beforeUpload={async (file) => {
+          onFiles={(files) => {
             // Directory upload keeps its own path — the whole tree inherits
             // its root's visibility, so we skip the mode-driven default and
             // let the server infer from the parent chain.
-            await pushDockFileList([file], libraryId, currentFolderId ?? undefined);
-
-            return false;
+            void pushDockFileList(files, libraryId, currentFolderId ?? undefined);
           }}
         >
           <Flexbox className={styles.card} padding={16}>

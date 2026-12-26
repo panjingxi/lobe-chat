@@ -2,10 +2,11 @@
  * @vitest-environment happy-dom
  */
 import { render, screen, waitFor } from '@testing-library/react';
-import { type ReactNode, useEffect } from 'react';
+import { type ReactNode, useEffect, useLayoutEffect } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { setPostRenderReady } from '@/spa/atoms/app';
+import { getAppPainted, setAppPainted, setPostRenderReady } from '@/spa/atoms/app';
+import type { SPABootstrap } from '@/types/spaServerConfig';
 import { setDevDockUnlocked } from '@/utils/devDockUnlock';
 
 import type SPAGlobalProviderComponent from './index';
@@ -13,11 +14,14 @@ import { type DevDockLayout as DevDockLayoutComponent } from './index';
 
 let SPAGlobalProvider: typeof SPAGlobalProviderComponent;
 let DevDockLayout: typeof DevDockLayoutComponent;
-const { cacheGateReleased, canAccessDevDock, devDockRenderError } = vi.hoisted(() => ({
-  cacheGateReleased: { current: true },
-  canAccessDevDock: vi.fn(() => false),
-  devDockRenderError: { current: null as Error | null },
-}));
+const { canAccessDevDock, devDockRenderError, initializeBuiltin, latestRuntimeConfig } = vi.hoisted(
+  () => ({
+    canAccessDevDock: vi.fn(() => false),
+    devDockRenderError: { current: null as Error | null },
+    initializeBuiltin: vi.fn(() => null),
+    latestRuntimeConfig: { current: undefined as unknown },
+  }),
+);
 
 vi.mock('@lobehub/ui', async (importOriginal) => {
   const React = await import('react');
@@ -25,16 +29,7 @@ vi.mock('@lobehub/ui', async (importOriginal) => {
   return {
     ...(await importOriginal<object>()),
     ContextMenuHost: () => React.createElement('div', { 'data-testid': 'context-menu-host' }),
-    ModalHost: () => React.createElement('div', { 'data-testid': 'legacy-modal-host' }),
     setContextMenuInterceptor: vi.fn(),
-  };
-});
-
-vi.mock('@lobehub/ui/base-ui', async (importOriginal) => {
-  const React = await import('react');
-
-  return {
-    ...(await importOriginal<object>()),
     ModalHost: () => React.createElement('div', { 'data-testid': 'base-modal-host' }),
     ToastHost: () => React.createElement('div', { 'data-testid': 'toast-host' }),
   };
@@ -58,7 +53,8 @@ vi.mock('@/components/DragUploadZone/DragUploadProvider', async () => {
   };
 });
 
-vi.mock('@/const/version', () => ({
+vi.mock('@/const/version', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   isDesktop: false,
 }));
 
@@ -100,15 +96,6 @@ vi.mock('@/layout/GlobalProvider/AppTheme', async () => {
   };
 });
 
-vi.mock('@/layout/GlobalProvider/CacheHydrationGate', async () => {
-  const React = await import('react');
-
-  return {
-    default: ({ children }: { children?: ReactNode }) =>
-      cacheGateReleased.current ? React.createElement(React.Fragment, null, children) : null,
-  };
-});
-
 vi.mock('@/layout/GlobalProvider/DynamicFavicon', () => ({
   default: () => <div data-testid="dynamic-favicon" />,
 }));
@@ -145,6 +132,7 @@ vi.mock('@/layout/GlobalProvider/ServerVersionOutdatedAlert', () => ({
 }));
 
 vi.mock('@/layout/GlobalProvider/StoreInitialization', () => ({
+  BuiltinAgentInitialization: initializeBuiltin,
   default: () => null,
 }));
 
@@ -152,8 +140,16 @@ vi.mock('@/store/serverConfig/Provider', async () => {
   const React = await import('react');
 
   return {
-    ServerConfigStoreProvider: ({ children }: { children?: ReactNode }) =>
-      React.createElement(React.Fragment, null, children),
+    ServerConfigStoreProvider: ({
+      children,
+      runtimeConfig,
+    }: {
+      children?: ReactNode;
+      runtimeConfig?: unknown;
+    }) => {
+      latestRuntimeConfig.current = runtimeConfig;
+      return React.createElement(React.Fragment, null, children);
+    },
   };
 });
 
@@ -179,12 +175,45 @@ describe('SPAGlobalProvider', () => {
   }, 30_000);
 
   beforeEach(() => {
-    cacheGateReleased.current = true;
+    initializeBuiltin.mockClear();
+    setAppPainted(false);
     canAccessDevDock.mockReturnValue(false);
     devDockRenderError.current = null;
+    latestRuntimeConfig.current = undefined;
     setDevDockUnlocked(false);
     Reflect.deleteProperty(window, '__SERVER_CONFIG__');
     setPostRenderReady(false);
+  });
+
+  it('renders the app and signals first paint on the first commit, with no cache hydration wait', () => {
+    render(
+      <SPAGlobalProvider>
+        <div data-testid="spa-route-content" />
+      </SPAGlobalProvider>,
+    );
+
+    expect(screen.getByTestId('spa-route-content')).toBeInTheDocument();
+    expect(initializeBuiltin).toHaveBeenCalled();
+    expect(getAppPainted()).toBe(true);
+  });
+
+  it('reports the first paint only after the route content has committed', () => {
+    let paintedWhenContentCommitted: boolean | undefined;
+    const RouteContent = () => {
+      useLayoutEffect(() => {
+        paintedWhenContentCommitted = getAppPainted();
+      }, []);
+      return null;
+    };
+
+    render(
+      <SPAGlobalProvider>
+        <RouteContent />
+      </SPAGlobalProvider>,
+    );
+
+    expect(paintedWhenContentCommitted).toBe(false);
+    expect(getAppPainted()).toBe(true);
   });
 
   afterEach(() => {
@@ -210,6 +239,24 @@ describe('SPAGlobalProvider', () => {
     );
 
     expect(await screen.findByTestId('dev-dock')).toBeInTheDocument();
+  });
+
+  it('does not mount DevDock in popup windows', async () => {
+    window.history.pushState({}, '', '/popup/stream');
+    try {
+      render(
+        <DevDockLayout>
+          <div data-testid="spa-route-content" />
+        </DevDockLayout>,
+      );
+
+      // Lazy DevDock resolves asynchronously; let it settle before asserting it never mounted.
+      await screen.findByTestId('spa-route-content');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(screen.queryByTestId('dev-dock')).toBeNull();
+    } finally {
+      window.history.pushState({}, '', '/');
+    }
   });
 
   it('does not mount DevDock in production without an unlock', () => {
@@ -312,7 +359,6 @@ describe('SPAGlobalProvider', () => {
       </SPAGlobalProvider>,
     );
 
-    expect(screen.getByTestId('legacy-modal-host')).toBeInTheDocument();
     expect(screen.getByTestId('base-modal-host')).toBeInTheDocument();
     expect(screen.getByTestId('toast-host')).toBeInTheDocument();
     expect(screen.getByTestId('context-menu-host')).toBeInTheDocument();
@@ -326,5 +372,38 @@ describe('SPAGlobalProvider', () => {
     );
 
     expect(screen.queryByTestId('dynamic-favicon')).not.toBeInTheDocument();
+  });
+
+  it('preloads identity and runtimeConfig from window.__SPA_BOOTSTRAP__ in browser', async () => {
+    const globalConfig = {
+      serverConfig: { telemetry: {} },
+      serverFeatureFlags: {},
+    } as SPABootstrap['globalConfig'];
+    window.__SPA_BOOTSTRAP__ = {
+      globalConfig,
+      userState: { userId: 'user_bootstrapped' } as SPABootstrap['userState'],
+    };
+
+    try {
+      vi.resetModules();
+      const { useUserStore } = await import('@/store/user');
+      const { default: BootstrappedProvider } = await import('./index');
+
+      expect(useUserStore.getState()).toMatchObject({
+        isLoaded: true,
+        isSignedIn: true,
+        user: { id: 'user_bootstrapped' },
+      });
+
+      render(
+        <BootstrappedProvider>
+          <div />
+        </BootstrappedProvider>,
+      );
+
+      expect(latestRuntimeConfig.current).toBe(globalConfig);
+    } finally {
+      Reflect.deleteProperty(window, '__SPA_BOOTSTRAP__');
+    }
   });
 });

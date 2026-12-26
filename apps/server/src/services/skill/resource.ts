@@ -7,12 +7,16 @@ import {
 import { getMimeType } from '@lobechat/utils';
 import debug from 'debug';
 import { sha256 } from 'js-sha256';
+import pMap from 'p-map';
 
+import { SKILL_FILE_PREFIX } from '@/database/repositories/skillZip';
 import { FileService } from '@/server/services/file';
 
 import { SkillResourceError } from './errors';
 
 const log = debug('lobe-chat:service:skill-resource');
+
+const STORE_RESOURCES_CONCURRENCY = 16;
 
 function isTextMimeType(mimeType: string): boolean {
   if (mimeType.startsWith('text/')) return true;
@@ -37,10 +41,11 @@ export class SkillResourceService {
 
   /**
    * Store resource files to S3/globalFiles
-   * Uses zipHash as path prefix for deduplication
+   * Content already stored by any skill version is reused, not uploaded again;
+   * new content goes under the zipHash prefix of the package that brought it
    * Only creates globalFiles records (no user files)
    *
-   * @param zipHash - ZIP package hash for deduplication
+   * @param zipHash - ZIP package hash, the key prefix of newly stored files
    * @param resources - Resource file mapping Map<VirtualPath, Buffer>
    * @returns Record<VirtualPath, SkillResourceMeta> mapping
    */
@@ -51,12 +56,29 @@ export class SkillResourceService {
     log('storeResources: starting with zipHash=%s, resourceCount=%d', zipHash, resources.size);
     const result: Record<string, SkillResourceMeta> = {};
 
+    // Paths with identical contents (e.g. several empty `__init__.py`) share one
+    // global file; registering that hash from parallel workers would race on its
+    // insert, so each distinct content is stored once, from its first path.
+    const pathsByHash = new Map<string, { buffer: Buffer; paths: string[] }>();
     for (const [virtualPath, buffer] of resources) {
-      log('storeResources: storing resource path=%s, size=%d bytes', virtualPath, buffer.length);
-      const fileHash = await this.storeResource(zipHash, virtualPath, buffer);
-      result[virtualPath] = { fileHash, size: buffer.length };
-      log('storeResources: stored resource path=%s, fileHash=%s', virtualPath, fileHash);
+      const fileHash = sha256(buffer);
+      const entry = pathsByHash.get(fileHash);
+      if (entry) entry.paths.push(virtualPath);
+      else pathsByHash.set(fileHash, { buffer, paths: [virtualPath] });
     }
+
+    // Each file is an object-storage upload plus a row insert; a Market skill can
+    // carry hundreds of them, so storing them one at a time dominated install time.
+    await pMap(
+      pathsByHash.values(),
+      async ({ buffer, paths }) => {
+        log('storeResources: storing resource path=%s, size=%d bytes', paths[0], buffer.length);
+        const fileHash = await this.storeResource(zipHash, paths[0], buffer);
+        for (const virtualPath of paths) result[virtualPath] = { fileHash, size: buffer.length };
+        log('storeResources: stored %d path(s), fileHash=%s', paths.length, fileHash);
+      },
+      { concurrency: STORE_RESOURCES_CONCURRENCY },
+    );
 
     log('storeResources: completed, stored %d resources', Object.keys(result).length);
     return result;
@@ -179,8 +201,15 @@ export class SkillResourceService {
     virtualPath: string,
     buffer: Buffer,
   ): Promise<string> {
-    // Use zipHash as path prefix, same ZIP resources share same path
-    const key = `skills/source_files/${zipHash}/${virtualPath}`;
+    // Files are read by content hash, so a version that keeps a file as it was
+    // needs no copy of its own.
+    const fileHash = sha256(buffer);
+    if (await this.fileService.isContentStored(fileHash, SKILL_FILE_PREFIX)) {
+      log('storeResource: reusing stored content hash=%s', fileHash);
+      return fileHash;
+    }
+
+    const key = `${SKILL_FILE_PREFIX}${zipHash}/${virtualPath}`;
     log('storeResource: uploading to key=%s', key);
 
     // Determine content type from file extension
@@ -191,7 +220,6 @@ export class SkillResourceService {
     log('storeResource: uploaded to S3 with contentType=%s', fileType);
 
     // Create globalFiles record only (no user files)
-    const fileHash = sha256(buffer);
     log('storeResource: creating global file record hash=%s, type=%s', fileHash, fileType);
 
     // Extract filename and dirname from key (actual storage path)

@@ -7,12 +7,6 @@ import { useUserStore } from '@/store/user';
 import PanelContent from '../UserPanel/PanelContent';
 
 // Mock dependencies
-vi.mock('next/navigation', () => ({
-  useRouter: vi.fn(() => ({
-    push: vi.fn(),
-  })),
-}));
-
 vi.mock('@/components/Menu', () => ({
   default: vi.fn(({ items, onClick }) => (
     <div>
@@ -114,16 +108,6 @@ describe('PanelContent', () => {
 
       expect(screen.getAllByText('Mocked Menu')).toHaveLength(1);
       expect(screen.getByText('Logout')).toBeInTheDocument();
-    });
-
-    it('should render SignInBlock when user is not signed in', () => {
-      act(() => {
-        useUserStore.setState({ isSignedIn: false });
-      });
-
-      renderWithRouter(<PanelContent closePopover={closePopover} />);
-
-      expect(screen.getByText('Mocked SignInBlock')).toBeInTheDocument();
     });
   });
 

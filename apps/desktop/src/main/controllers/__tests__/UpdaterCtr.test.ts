@@ -29,8 +29,13 @@ const mockSwitchChannel = vi.fn();
 const mockStoreGet = vi.fn();
 const mockStoreSet = vi.fn();
 
+const mockCliSwitchChannel = vi.fn();
+
 const mockApp = {
-  rendererUpdateManager: {
+  cliUpdateManager: {
+    switchChannel: mockCliSwitchChannel,
+  },
+  coreUpdateManager: {
     switchChannel: mockRendererSwitchChannel,
   },
   storeManager: {
@@ -104,6 +109,7 @@ describe('UpdaterCtr', () => {
 
       expect(mockStoreSet).toHaveBeenCalledWith('updateChannel', 'canary');
       expect(mockRendererSwitchChannel).toHaveBeenCalledWith('canary');
+      expect(mockCliSwitchChannel).toHaveBeenCalledWith('canary');
       expect(mockSwitchChannel).toHaveBeenCalledWith('canary');
     });
 

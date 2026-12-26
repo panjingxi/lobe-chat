@@ -7,6 +7,7 @@ interface GlobalStateMock {
 
 const mocks = vi.hoisted(() => ({
   activeWorkspaceSlug: null as string | null,
+  enableDashboard: false,
   showMarket: true,
 }));
 
@@ -21,12 +22,22 @@ vi.mock('@/store/global', () => ({
     selector({ toggleCommandMenu: vi.fn() }),
 }));
 
+const ENABLE_DASHBOARD = 'enableDashboard';
 vi.mock('@/store/serverConfig', () => ({
-  featureFlagsSelectors: {},
-  useServerConfigStore: () => ({
-    hideGitHub: false,
-    showMarket: mocks.showMarket,
-  }),
+  featureFlagsSelectors: 'featureFlags',
+  serverConfigSelectors: { enableDashboard: ENABLE_DASHBOARD },
+  useServerConfigStore: (selector: unknown) =>
+    selector === ENABLE_DASHBOARD
+      ? mocks.enableDashboard
+      : { hideGitHub: false, showMarket: mocks.showMarket },
+}));
+
+vi.mock('@/store/user', () => ({
+  useUserStore: () => false,
+}));
+
+vi.mock('@/store/user/selectors', () => ({
+  labPreferSelectors: { enableProjects: vi.fn() },
 }));
 
 vi.mock('@/business/client/hooks/useActiveWorkspaceSlug', () => ({
@@ -37,6 +48,40 @@ describe('useNavLayout', () => {
   beforeEach(() => {
     mocks.activeWorkspaceSlug = null;
     mocks.showMarket = true;
+    mocks.enableDashboard = false;
+  });
+
+  const dashboardItem = async () => {
+    const { useNavLayout } = await import('./useNavLayout');
+    const { result } = renderHook(() => useNavLayout());
+    return result.current.topNavItems.find((item) => item.key === 'dashboard');
+  };
+
+  // Boards stay reachable at /dashboard and from widget links; the home
+  // sidebar no longer carries an entry for them.
+  it.each([null, 'lobe-team'])(
+    'keeps Dashboards out of the home sidebar even with the flag on (workspace: %s)',
+    async (slug) => {
+      mocks.enableDashboard = true;
+      mocks.activeWorkspaceSlug = slug as typeof mocks.activeWorkspaceSlug;
+      expect(await dashboardItem()).toBeUndefined();
+    },
+  );
+
+  const goalsItem = async () => {
+    const { useNavLayout } = await import('./useNavLayout');
+    const { result } = renderHook(() => useNavLayout());
+    return result.current.topNavItems.find((item) => item.key === 'goals');
+  };
+
+  it.each([null, 'acme'])('merges Goals into Tasks (workspace: %s)', async (slug) => {
+    mocks.activeWorkspaceSlug = slug as typeof mocks.activeWorkspaceSlug;
+    expect(await goalsItem()).toBeUndefined();
+
+    const { useNavLayout } = await import('./useNavLayout');
+    const { result } = renderHook(() => useNavLayout());
+    const tasks = result.current.topNavItems.find((item) => item.key === 'tasks');
+    expect(tasks?.additionalActiveTabs).toEqual(['goals', 'goal', 'task']);
   });
 
   it('keeps Memory visible in personal mode', async () => {
@@ -48,14 +93,29 @@ describe('useNavLayout', () => {
     expect(memoryItem?.hidden).not.toBe(true);
   });
 
-  it('hides Memory in workspace mode', async () => {
+  it('does not list Pages, which now lives in Docs', async () => {
+    const { useNavLayout } = await import('./useNavLayout');
+    const { result } = renderHook(() => useNavLayout());
+
+    const navKeys = [...result.current.topNavItems, ...result.current.bottomMenuItems].map(
+      (item) => item.key,
+    );
+
+    expect(navKeys).not.toContain('pages');
+    expect(navKeys).toContain('resource');
+  });
+
+  it('lists Skills and Memory in a workspace too', async () => {
     mocks.activeWorkspaceSlug = 'lobe-team';
 
     const { useNavLayout } = await import('./useNavLayout');
     const { result } = renderHook(() => useNavLayout());
+    const byKey = (key: string) => result.current.bottomMenuItems.find((item) => item.key === key);
 
-    const memoryItem = result.current.bottomMenuItems.find((item) => item.key === 'memory');
-
-    expect(memoryItem?.hidden).toBe(true);
+    expect(byKey('skills')).toMatchObject({ url: '/skills' });
+    expect(byKey('skills')?.hidden).toBeFalsy();
+    // Keyed apart from the retired `memory` layout id; active on `/memory/*`.
+    expect(byKey('memories')).toMatchObject({ activeTab: 'memory', url: '/memory' });
+    expect(byKey('memories')?.hidden).toBeFalsy();
   });
 });

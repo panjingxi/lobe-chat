@@ -1,9 +1,17 @@
 'use client';
 
-import { Block, Center, stopPropagation } from '@lobehub/ui';
-import type { DropdownItem } from '@lobehub/ui/base-ui';
-import { ActionIcon, DropdownMenu, Skeleton, Text } from '@lobehub/ui/base-ui';
-import { createStaticStyles, cx } from 'antd-style';
+import type { DropdownItem } from '@lobehub/ui';
+import {
+  ActionIcon,
+  Block,
+  Center,
+  createStaticStyles,
+  cx,
+  DropdownMenu,
+  Skeleton,
+  stopPropagation,
+  Text,
+} from '@lobehub/ui';
 import { ChevronsUpDownIcon } from 'lucide-react';
 import type { DragEvent } from 'react';
 import { memo, useCallback, useMemo, useState } from 'react';
@@ -11,7 +19,9 @@ import { useTranslation } from 'react-i18next';
 
 import BusinessKnowledgeBaseImportAction from '@/business/client/BusinessKnowledgeBaseImportAction';
 import { useActiveWorkspaceId } from '@/business/client/hooks/useActiveWorkspaceId';
+import AgentAvatar from '@/components/AgentAvatar';
 import LibraryStatusIcon from '@/components/LibIcon/StatusIcon';
+import { ICON_SIZE } from '@/const/iconSize';
 import { useDragActive } from '@/features/ResourceManager/DndContextWrapper';
 import { useResourceManagerStore } from '@/features/ResourceManager/store';
 import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
@@ -42,12 +52,17 @@ const Head = memo<{ id: string }>(({ id }) => {
   const navigate = useWorkspaceAwareNavigate();
   const activeWorkspaceId = useActiveWorkspaceId();
   const name = useKnowledgeBaseStore(knowledgeBaseSelectors.getKnowledgeBaseNameById(id));
+  const agent = useKnowledgeBaseStore(
+    (s) => knowledgeBaseSelectors.getKnowledgeBaseById(id)(s)?.agent,
+  );
   const [setMode, setLibraryId] = useResourceManagerStore((s) => [s.setMode, s.setLibraryId]);
   const isDragActive = useDragActive();
   const [isDropZoneActive, setIsDropZoneActive] = useState(false);
 
   const useFetchKnowledgeBaseList = useKnowledgeBaseStore((s) => s.useFetchKnowledgeBaseList);
-  const { data: libraries } = useFetchKnowledgeBaseList();
+  // Fetch orchestration only; the rows are read from the replica view below.
+  useFetchKnowledgeBaseList();
+  const libraries = useKnowledgeBaseStore(knowledgeBaseSelectors.getKnowledgeBaseList());
   const activeLibrary = libraries?.find((library) => library.id === id) as
     (NonNullable<typeof libraries>[number] & { memberRestricted?: boolean }) | undefined;
 
@@ -95,7 +110,7 @@ const Head = memo<{ id: string }>(({ id }) => {
         icon: (
           <Center className={styles.menuIcon} style={{ minWidth: 16 }} width={16}>
             <LibraryStatusIcon
-              size={14}
+              size={ICON_SIZE.sm}
               visibility={library.visibility}
               memberRestricted={
                 (library as typeof library & { memberRestricted?: boolean }).memberRestricted
@@ -106,7 +121,7 @@ const Head = memo<{ id: string }>(({ id }) => {
         key: library.id,
         label: library.name,
         onClick: () => handleLibrarySwitch(library.id),
-        style: library.id === id ? { backgroundColor: 'var(--ant-control-item-bg-active)' } : {},
+        style: library.id === id ? { backgroundColor: 'var(--lobe-control-item-bg-active)' } : {},
       },
       visibility: library.visibility,
     }));
@@ -136,11 +151,21 @@ const Head = memo<{ id: string }>(({ id }) => {
       onDrop={handleDrop}
     >
       <Center style={{ minWidth: 32 }} width={32}>
-        <LibraryStatusIcon
-          memberRestricted={activeLibrary?.memberRestricted}
-          size={18}
-          visibility={activeLibrary?.visibility}
-        />
+        {agent ? (
+          <AgentAvatar
+            agentId={agent.agentId}
+            avatar={agent.avatar}
+            background={agent.backgroundColor ?? undefined}
+            name={name}
+            size={24}
+          />
+        ) : (
+          <LibraryStatusIcon
+            memberRestricted={activeLibrary?.memberRestricted}
+            size={ICON_SIZE.lg}
+            visibility={activeLibrary?.visibility}
+          />
+        )}
       </Center>
       {!name ? (
         <Skeleton.Text width={80} />

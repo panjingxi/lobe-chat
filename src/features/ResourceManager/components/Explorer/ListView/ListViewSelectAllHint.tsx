@@ -1,5 +1,4 @@
-import { Flexbox } from '@lobehub/ui';
-import { Button } from '@lobehub/ui/base-ui';
+import { Button, Flexbox } from '@lobehub/ui';
 import { useTranslation } from 'react-i18next';
 
 import type { SelectAllState } from '@/features/ResourceManager/store/initialState';
@@ -9,11 +8,11 @@ import { styles } from './styles';
 
 interface ListViewSelectAllHintProps {
   dataLength: number;
+  isWorkspace?: boolean;
   onSelectAllResources: () => Promise<void>;
   selectAllState: SelectAllState;
   selectedCount: number;
   showSelectAllHint: boolean;
-  showUploader?: boolean;
   total?: number;
 }
 
@@ -22,7 +21,7 @@ const ListViewSelectAllHint = ({
   onSelectAllResources,
   selectedCount,
   selectAllState,
-  showUploader = true,
+  isWorkspace = false,
   showSelectAllHint,
   total,
 }: ListViewSelectAllHintProps) => {
@@ -37,7 +36,7 @@ const ListViewSelectAllHint = ({
       align={'center'}
       className={styles.selectAllHint}
       gap={6}
-      style={{ minWidth: getListViewMinWidth(showUploader) }}
+      style={{ minWidth: getListViewMinWidth(isWorkspace) }}
       wrap={'wrap'}
     >
       <span>
@@ -55,7 +54,7 @@ const ListViewSelectAllHint = ({
         )}
       </span>
       {selectAllState !== 'all' && (
-        <Button size={'small'} type={'link'} onClick={onSelectAllResources}>
+        <Button size={'small'} variant={'link'} onClick={onSelectAllResources}>
           {total && total > dataLength
             ? t('FileManager.total.selectAll', {
                 count: total,

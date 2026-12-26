@@ -5,7 +5,9 @@ import type { SWRResponse } from 'swr';
 
 import { getActiveWorkspaceId } from '@/business/client/hooks/useActiveWorkspaceId';
 import { getActiveWorkspaceSlug } from '@/business/client/hooks/useActiveWorkspaceSlug';
+import { WEB_APP_VERSION } from '@/const/appVersion';
 import { CURRENT_VERSION, isDesktop } from '@/const/version';
+import { migrateHomeCustomization } from '@/features/Home/CustomizeModal/config';
 import { buildWorkspaceAwarePath } from '@/features/Workspace/workspaceAwarePath';
 import { useOnlyFetchOnceSWR } from '@/libs/swr';
 import { globalKeys } from '@/libs/swr/keys';
@@ -165,7 +167,7 @@ export class GlobalGeneralActionImpl {
   };
 
   updateResourceManagerColumnWidth = (
-    column: 'name' | 'date' | 'size' | 'uploader',
+    column: keyof typeof DEFAULT_RESOURCE_MANAGER_COLUMN_WIDTHS,
     width: number,
   ): void => {
     const currentWidths = {
@@ -222,6 +224,12 @@ export class GlobalGeneralActionImpl {
     );
   };
 
+  setNavPanelResizing = (resizing: boolean): void => {
+    if (!!this.#get().isNavPanelResizing === resizing) return;
+
+    this.#set({ isNavPanelResizing: resizing }, false, n('setNavPanelResizing'));
+  };
+
   updateSystemStatus = (
     status: Partial<SystemStatus>,
     action?: any,
@@ -250,9 +258,10 @@ export class GlobalGeneralActionImpl {
       {
         focusThrottleInterval: 1000 * 60 * 30,
         onSuccess: (data: string) => {
-          if (!valid(CURRENT_VERSION) || !valid(data)) return;
+          const version = isDesktop ? CURRENT_VERSION : WEB_APP_VERSION;
+          if (!valid(version) || !valid(data)) return;
 
-          const currentVersion = parse(CURRENT_VERSION);
+          const currentVersion = parse(version);
           const latestVersion = parse(data);
 
           if (!currentVersion || !latestVersion) return;
@@ -321,8 +330,12 @@ export class GlobalGeneralActionImpl {
       globalKeys.systemStatus(),
       () => this.#get().statusStorage.getFromLocalStorage(),
       {
-        onSuccess: (status) => {
+        onSuccess: (storedStatus) => {
           this.#set({ isStatusInit: true }, false, 'setStatusInit');
+
+          // Same one-time Home defaults migration as `createInitialSystemStatus`;
+          // without it this merge would restore the stored old Full values.
+          const status = migrateHomeCustomization(storedStatus);
 
           // Reset transient UI states that should not persist across page reloads
           const statusWithResetTransientStates = {

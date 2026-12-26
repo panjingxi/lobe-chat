@@ -12,14 +12,13 @@ import type { FileAction } from './slices/chat';
 import { createFileSlice } from './slices/chat';
 import type { FileChunkAction } from './slices/chunk';
 import { createFileChunkSlice } from './slices/chunk';
+import { type ResourceCreatorAction, ResourceCreatorActionImpl } from './slices/creator/action';
 import type { DocumentAction } from './slices/document';
 import { createDocumentSlice } from './slices/document';
 import type { FileManageAction } from './slices/fileManager';
 import { createFileManageSlice } from './slices/fileManager';
 import type { ResourceAction } from './slices/resource/action';
 import { ResourceActionImpl } from './slices/resource/action';
-import type { TTSFileAction } from './slices/tts';
-import { createTTSFileSlice } from './slices/tts';
 import type { FileUploadAction } from './slices/upload/action';
 import { createFileUploadSlice } from './slices/upload/action';
 
@@ -29,20 +28,20 @@ export interface FileStore
   extends
     FileAction,
     DocumentAction,
-    TTSFileAction,
     FileManageAction,
     FileChunkAction,
     FileUploadAction,
+    ResourceCreatorAction,
     ResourceAction,
     ResetableStore,
     FilesStoreState {}
 
 type FileStoreAction = FileAction &
   DocumentAction &
-  TTSFileAction &
   FileManageAction &
   FileChunkAction &
   FileUploadAction &
+  ResourceCreatorAction &
   ResourceAction &
   ResetableStore;
 
@@ -58,9 +57,9 @@ const createStore: StateCreator<FileStore, [['zustand/devtools', never]]> = (
     createFileSlice(...params),
     createDocumentSlice(...params),
     createFileManageSlice(...params),
-    createTTSFileSlice(...params),
     createFileChunkSlice(...params),
     createFileUploadSlice(...params),
+    new ResourceCreatorActionImpl(...params),
     new ResourceActionImpl(...params),
     new FileStoreResetAction(...params),
   ]),

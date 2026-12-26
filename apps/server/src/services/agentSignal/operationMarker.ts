@@ -39,7 +39,14 @@ export const readAgentSignalMarker = (
   metadata: unknown,
 ): AgentSignalOperationMarker | undefined => {
   if (!isRecord(metadata)) return undefined;
-  const marker = metadata.agentSignal;
+  return parseAgentSignalMarker(metadata.agentSignal);
+};
+
+/**
+ * Validates a raw marker value (`operation.metadata.agentSignal` or
+ * `state.origin.signal`). Returns `undefined` unless it names a known kind.
+ */
+export const parseAgentSignalMarker = (marker: unknown): AgentSignalOperationMarker | undefined => {
   if (!isRecord(marker)) return undefined;
 
   const kind = marker.kind;
@@ -56,6 +63,9 @@ export const readAgentSignalMarker = (
     ...(str(marker.reviewWindowStart) ? { reviewWindowStart: str(marker.reviewWindowStart) } : {}),
     ...(str(marker.sourceId) ? { sourceId: str(marker.sourceId) } : {}),
     ...(str(marker.topicId) ? { topicId: str(marker.topicId) } : {}),
+    ...(marker.trigger === 'user' || marker.trigger === 'nightly-review'
+      ? { trigger: marker.trigger }
+      : {}),
     ...(str(marker.triggerMessageId) ? { triggerMessageId: str(marker.triggerMessageId) } : {}),
   };
 };

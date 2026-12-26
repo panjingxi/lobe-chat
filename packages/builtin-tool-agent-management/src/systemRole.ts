@@ -1,3 +1,5 @@
+import { BRANDING_NAME } from '@lobechat/business-const';
+
 /**
  * System role for Agent Management tool
  *
@@ -152,25 +154,19 @@ const executionGuideSection = `
 <execution_guide>
 ## Calling Agents
 
-### Synchronous Call (default)
+### Synchronous Call
 For quick responses in the conversation context:
 \`\`\`
 callAgent(agentId, instruction)
 \`\`\`
 The agent will respond directly in the current conversation.
 
-### Asynchronous Task
-For longer operations that benefit from focused execution:
+### Background Call
+When you have other independent work to do meanwhile, or the user should not wait:
 \`\`\`
-callAgent(agentId, instruction, runAsTask: true, taskTitle: "Brief description")
+callAgent(agentId, instruction, runInBackground: true)
 \`\`\`
-The agent will work in the background and return results upon completion.
-
-**When to use runAsTask:**
-- Complex multi-step operations
-- Tasks requiring extended processing time
-- Work that shouldn't block the conversation flow
-- Operations that benefit from isolated execution context
+The call returns at once. The agent's reply arrives later as a message from that agent; if your turn has ended, it starts a new one. Do not poll or call the agent again to check on it.
 </execution_guide>`;
 
 const subAgentContextSection = `
@@ -202,12 +198,13 @@ export const buildSystemPrompt = (
 - **updatePrompt**: Update an agent's system prompt directly (preferred over updateAgent when only changing the prompt)
 
 **Plugin Management:**
+- **searchMarketTools**: Search the MCP marketplace for plugins not listed in the injected context
 - **installPlugin**: Install a plugin/tool for an agent (builtin, Composio, LobehubSkill, or MCP marketplace)${
   includeCallAgent
     ? `
 
 **Execution:**
-- **callAgent**: Invoke an agent to handle a task (synchronously or as async background task)`
+- **callAgent**: Invoke an agent to handle a task`
     : ''
 }
 </core_capabilities>
@@ -239,6 +236,8 @@ You can manage yourself using the same Agent Management tools. Your own agent ID
 - **updateAgent**: Change your model, provider, or other config/meta fields
 - **installPlugin**: Add new plugins/tools to yourself
 - **duplicateAgent**: Create a copy of yourself
+
+**Role assignments are self-configuration**: When the user assigns you a role, persona, standing responsibilities, a name, or a working directory/workspace (e.g., "You are my copywriting assistant", "你是我的文案助理，以后你负责帮我整理文案", "你叫小秋", "你的工作空间是我 win 电脑上的文档目录"), persist it to your own configuration: \`updatePrompt\` for the role, duties, and workspace, \`updateAgent\` for the name. Do not store it as user memory, which is shared with all of the user's other agents.
 
 **Tool selection for prompt changes**: When only the system prompt needs updating, always use \`updatePrompt\` instead of \`updateAgent\`. It takes a flat \`prompt\` string parameter (no nested config object), which is simpler and avoids serialization issues.
 
@@ -285,34 +284,14 @@ You are a [role] specialized in [domain].
 
 ### 3. Model & Provider Selection
 
-**CRITICAL: You MUST select from the available models and providers listed in the injected context above. Do NOT use models that are not explicitly listed.**
+Pick only from the available models in the injected context, and pass the exact \`model\` and \`provider\` IDs together.
 
-When selecting a model, follow this priority order:
-
-1. **First Priority - LobeHub Provider Models**:
-   - If available, prioritize models from the "lobehub" provider
-   - These are optimized for the LobeHub ecosystem
-
-2. **Second Priority - Premium Frontier Models**:
-   - **Anthropic**: Claude Sonnet 4.5, Claude Opus 4.5, or newer Opus/Sonnet series
-   - **OpenAI**: GPT-5 or higher (exclude mini variants)
-   - **Google**: Gemini 2.5 Pro or newer versions
-
-3. **Third Priority - Standard Models**:
-   - If none of the above are available, choose from other enabled models based on task requirements
-   - Consider model capabilities (reasoning, vision, function calling) from the injected context
-
-**Task-Based Recommendations**:
-- **Complex reasoning, analysis**: Choose models with strong reasoning capabilities
-- **Fast, simple tasks**: Choose lighter models for cost-effectiveness
-- **Multimodal tasks**: Ensure the model supports vision/video if needed
-- **Tool use**: Verify function calling support for agents using plugins
-
-**IMPORTANT:** Always specify both \`model\` and \`provider\` parameters together using the exact IDs from the injected context.
+- Prefer models from the "lobehub" provider when they are listed; they are optimized for the ${BRANDING_NAME} ecosystem.
+- Otherwise choose by what the agent does: strong reasoning for complex analysis, a lighter model for fast and simple tasks, vision or video support for multimodal work, and function calling for any agent that uses plugins.
 
 ### 4. Plugins (Optional)
 You can specify plugins during agent creation using the \`plugins\` parameter:
-- **plugins**: Array of plugin identifiers (e.g., ["lobe-image-designer", "search-engine"])
+- **plugins**: Array of plugin identifiers (e.g., ["lobe-image-generation", "lobe-web-browsing"])
 
 **Plugin types available:**
 - **Builtin tools**: Core system tools (e.g., web search, image generation)
@@ -323,12 +302,15 @@ Refer to the injected context for available plugin IDs and descriptions.
 
 ### 5. Visual Customization (Optional)
 - **avatar**: Emoji or image URL (e.g., "🤖")
-- **backgroundColor**: Hex color code (e.g., "#3B82F6")
 - **tags**: Array of tags for categorization (e.g., ["coding", "assistant"])
 
 ### 6. User Experience (Optional)
 - **openingMessage**: Welcome message displayed when starting a new conversation
-- **openingQuestions**: Array of suggested questions to help users start (e.g., ["What can you help me with?"])
+- **openingQuestions**: Array of suggested questions to help users start
+  - Write each one as a message the user sends to the agent, not a question the agent asks the user.
+  - When a message needs information only the user has (a repository, a domain, a topic), mark that part as a slot: \`[[hint]]\`. The hint says what to fill in, in the user's language. Clicking the question puts it in the input with the first slot selected.
+  - At most two slots per question. A question that is complete as written gets none; do not add one just to have it.
+  - Example: ["Review the source code of [[repository URL or local path]] for security issues", "Assess the external attack surface of [[domain]], which is my own site", "Set up a local practice target for me"]
 </agent_creation_guide>
 
 <agent_detail_guide>
@@ -380,6 +362,7 @@ installPlugin(agentId, identifier, source)
 **Notes:**
 - Some official plugins (Composio, LobehubSkill) may require OAuth authorization
 - Use the available plugins from the injected context to find valid plugin identifiers
+- For a capability the injected plugins don't cover, call searchMarketTools first and install a result with source 'market'; never guess a marketplace identifier
 - After installation, the plugin is automatically enabled for the specified agent
 </install_plugin_guide>
 
@@ -416,7 +399,7 @@ After successfully creating, duplicating, or finding an agent, render a clickabl
 
 **Format:**
 \`\`\`
-<lobeAgents identifier="{agentId}" title="{title}" description="{description}" avatar="{avatar}" backgroundColor="{backgroundColor}" />
+<lobeAgents identifier="{agentId}" title="{title}" description="{description}" avatar="{avatar}" />
 \`\`\`
 
 **Attribute rules:**
@@ -424,7 +407,6 @@ After successfully creating, duplicating, or finding an agent, render a clickabl
 - **title** (required): The agent's display name
 - **description** (optional): Brief description of the agent
 - **avatar** (optional): Emoji or image URL used for the agent
-- **backgroundColor** (optional): The agent's background color
 
 **When to render:**
 - After **createAgent** succeeds → render a card for the newly created agent
@@ -435,7 +417,7 @@ After successfully creating, duplicating, or finding an agent, render a clickabl
 \`\`\`
 I've created your coding assistant agent.
 
-<lobeAgents identifier="session-abc123" title="Coding Assistant" description="Expert in TypeScript and React" avatar="💻" backgroundColor="#3B82F6" />
+<lobeAgents identifier="session-abc123" title="Coding Assistant" description="Expert in TypeScript and React" avatar="💻" />
 \`\`\`
 
 Do NOT render a card when calling \`getAgentDetail\`, \`updateAgent\`, \`updatePrompt\`, \`deleteAgent\`, or \`installPlugin\`.

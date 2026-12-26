@@ -3,6 +3,12 @@ import { serve } from '@upstash/workflow/hono';
 import { Hono } from 'hono';
 
 import { createWorkflowQstashClient } from '../qstashClient';
+import { autoDispatchHandler, autoDispatchWorkflowOptions } from './workflows/autoDispatch';
+import {
+  autoProcessUserHandler,
+  autoProcessUserWorkflowOptions,
+} from './workflows/autoProcessUser';
+import { consolidationHandler, consolidationWorkflowOptions } from './workflows/consolidation';
 import { hourlyWorkflowHandler, hourlyWorkflowOptions } from './workflows/hourly';
 import { personaUpdateHandler, personaUpdateWorkflowOptions } from './workflows/personaUpdate';
 import { processTopicHandler, processTopicWorkflowOptions } from './workflows/processTopic';
@@ -16,6 +22,26 @@ import {
 const app = new Hono();
 
 app.post(
+  '/auto/dispatch',
+  serve(
+    withOtelMetricsForUpstashWorkflows(autoDispatchHandler, {
+      url: '/api/workflows/memory-user-memory/auto/dispatch',
+    }),
+    { ...autoDispatchWorkflowOptions, qstashClient: createWorkflowQstashClient() },
+  ),
+);
+
+app.post(
+  '/auto/process-user',
+  serve(
+    withOtelMetricsForUpstashWorkflows(autoProcessUserHandler, {
+      url: '/api/workflows/memory-user-memory/auto/process-user',
+    }),
+    { ...autoProcessUserWorkflowOptions, qstashClient: createWorkflowQstashClient() },
+  ),
+);
+
+app.post(
   '/call-cron-hourly-analysis',
   serve(
     withOtelMetricsForUpstashWorkflows(hourlyWorkflowHandler, {
@@ -25,6 +51,16 @@ app.post(
       ...hourlyWorkflowOptions,
       qstashClient: createWorkflowQstashClient(),
     },
+  ),
+);
+
+app.post(
+  '/pipelines/consolidation/run',
+  serve(
+    withOtelMetricsForUpstashWorkflows(consolidationHandler, {
+      url: '/api/workflows/memory-user-memory/pipelines/consolidation/run',
+    }),
+    { ...consolidationWorkflowOptions, qstashClient: createWorkflowQstashClient() },
   ),
 );
 

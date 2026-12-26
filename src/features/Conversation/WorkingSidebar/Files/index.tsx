@@ -1,46 +1,85 @@
 'use client';
 
 import type { ProjectFileIndexEntry } from '@lobechat/electron-client-ipc';
-import { Center, copyToClipboard, Empty, Flexbox, Icon, stopPropagation } from '@lobehub/ui';
-import { ActionIcon, Button, DropdownMenu, Input, toast } from '@lobehub/ui/base-ui';
-import type { GitStatusEntry } from '@pierre/trees';
-import { createStaticStyles } from 'antd-style';
 import {
-  CheckIcon,
-  ChevronDownIcon,
+  ActionIcon,
+  Button,
+  Center,
+  DropdownMenu,
+  Empty,
+  Flexbox,
+  Icon,
+  Input,
+  stopPropagation,
+} from '@lobehub/ui';
+import { cssVar } from '@lobehub/ui/stylex/cssVar.stylex';
+import type { GitStatusEntry } from '@pierre/trees';
+import * as stylex from '@stylexjs/stylex';
+import {
+  BoxIcon,
+  CloudIcon,
+  CloudOffIcon,
+  EllipsisIcon,
   FileIcon,
+  FilePlusIcon,
+  FileWarningIcon,
+  FolderPlusIcon,
   FolderTreeIcon,
   FoldVerticalIcon,
   GitCompareArrowsIcon,
-  ListFilterIcon,
+  LoaderCircleIcon,
+  MonitorOffIcon,
+  RotateCwIcon,
   SearchIcon,
+  TimerOffIcon,
   XIcon,
 } from 'lucide-react';
-import type { DragEvent } from 'react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
-
-import NeuralNetworkLoading from '@/components/NeuralNetworkLoading';
-import { startWorkspaceFileDrag } from '@/features/ChatInput/InputEditor/workspaceFileDragData';
-import type { ExplorerTreeNode } from '@/features/ExplorerTree';
 import {
-  ExplorerTree,
-  FOLDER_ICON_CSS,
-  getExplorerTreeStyleVars,
-  HIDE_POINTER_FOCUS_RING_CSS,
-} from '@/features/ExplorerTree';
+  memo,
+  type MutableRefObject,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useTranslation } from 'react-i18next';
+import { useInRouterContext } from 'react-router';
+
+import { SkeletonList } from '@/components/Skeleton/NavPanel/List';
+import { ICON_SIZE } from '@/const/iconSize';
+import { buildAgentProfileTabPath } from '@/features/AgentProfileTabs/tabOptions';
+import { MANAGED_DEVICE_USAGE_PATH } from '@/features/ChatInput/ControlBar/showManagedDeviceWakeError';
+import type { ExplorerTreeNode } from '@/features/ExplorerTree';
+import { ExplorerTree, getExplorerTreeStyleVars } from '@/features/ExplorerTree';
 import type { ExplorerTreeHandle } from '@/features/ExplorerTree/types';
-import { usePublishWorkspaceHtmlFromFile } from '@/features/Portal/LocalFile/usePublishWorkspaceHtmlFromFile';
-import type { NativeContextMenuItem } from '@/libs/contextMenu/types';
-import { localFileService } from '@/services/electron/localFileService';
+import {
+  CloudWakeUpgradeAction,
+  ManagedDeviceWakeEmptyState,
+} from '@/features/WorkingDirectory/sources/ManagedDeviceWakeEmptyState';
+import { isManagedDeviceWakeStateKind } from '@/features/WorkingDirectory/sources/managedDeviceWakeState';
+import { useManagedDeviceActivity } from '@/features/WorkingDirectory/sources/useManagedDeviceActivity';
+import { useManagedDeviceWake } from '@/features/WorkingDirectory/sources/useManagedDeviceWake';
+import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
+import { useClientDataSWR } from '@/libs/swr';
 import { projectFileService } from '@/services/projectFile';
-import { useChatStore } from '@/store/chat';
+import { useAgentStore } from '@/store/agent';
+import { useDeviceList } from '@/store/device/useDeviceList';
 import { useGlobalStore } from '@/store/global';
+import { isPersistedPartialIndex } from '@/store/projectFile';
+import { useDensityTokens } from '@/styles/density';
+import { densityTokens, sidebarRow } from '@/styles/density.stylex';
 
 import { filterProjectFileEntries, mergeMissingDeletedEntries } from './fileFilter';
+import { resolveFilesEmptyState, resolveFilesFooterNotice } from './filesDeviceState';
+import { FILE_TREE_UNSAFE_CSS } from './fileTreeStyle';
 import { isExcludedProjectFileEntry } from './fileVisibility';
-import { buildGitStatusEntries, useGitWorkingTreeFiles } from './useGitWorkingTreeFiles';
-import { useProjectFiles } from './useProjectFiles';
+import { getAncestorIds, getParentRelativePath, PROJECT_ROOT_NODE_ID } from './treePaths';
+import { useCollapsedDirectoryChildren } from './useCollapsedDirectoryChildren';
+import { useFilesTreeSources } from './useFilesTreeSources';
+import { useFileTreeActions } from './useFileTreeActions';
+import { buildGitStatusEntries } from './useGitWorkingTreeFiles';
 
 interface FilesProps {
   /**
@@ -50,74 +89,110 @@ interface FilesProps {
    * hidden for remote — there's no local filesystem to act on.
    */
   deviceId?: string;
+  /**
+   * The topic's temporary sandbox rather than its folder on the drive: read
+   * live from the conversation's session, and gone once it is recycled.
+   */
+  sandboxEphemeral?: boolean;
+  /**
+   * Serves the tree from a sandbox INSTANCE, with no conversation involved —
+   * the environment panel browsing an instance nobody is talking to.
+   */
+  sandboxInstanceId?: string;
+  /**
+   * Serves the tree from the cloud sandbox's workspace instead of a machine.
+   * The topic names the warm session the read goes through; it is not a scope.
+   */
+  sandboxTopicId?: string;
   workingDirectory: string;
 }
 
-const styles = createStaticStyles(({ css, cssVar }) => ({
-  tree: css`
-    --trees-bg-override: transparent;
-    --trees-border-color-override: transparent;
-    --trees-selected-bg-override: ${cssVar.colorFillSecondary};
-    --trees-selected-fg-override: ${cssVar.colorText};
-    --trees-bg-muted-override: ${cssVar.colorFillTertiary};
-    --trees-fg-override: ${cssVar.colorTextSecondary};
-    --trees-fg-muted-override: ${cssVar.colorTextSecondary};
-    --trees-accent-override: ${cssVar.colorPrimary};
-    --trees-padding-inline-override: 0px;
-    --trees-font-size-override: 12px;
-    --trees-border-radius-override: 6px;
+const styles = stylex.create({
+  tree: {
+    '--trees-bg-override': 'transparent',
+    '--trees-border-color-override': 'transparent',
+    '--trees-selected-bg-override': cssVar.colorFillSecondary,
+    '--trees-selected-fg-override': cssVar.colorText,
+    '--trees-bg-muted-override': cssVar.colorFillTertiary,
+    '--trees-fg-override': cssVar.colorTextSecondary,
+    '--trees-fg-muted-override': cssVar.colorTextSecondary,
+    '--trees-accent-override': cssVar.colorPrimary,
+    '--trees-padding-inline-override': sidebarRow.paneInline,
+    '--trees-item-margin-x-override': '0px',
+    '--trees-item-padding-x-override': sidebarRow.paddingInline,
+    '--trees-item-row-gap-override': sidebarRow.gap,
+    '--trees-font-size-override': sidebarRow.textFontSize,
+    '--trees-border-radius-override': sidebarRow.radius,
+    'flex': '1',
+    'minHeight': '0',
+    'paddingBlockStart': sidebarRow.paneBlockStart,
+  },
+  subheader: {
+    display: 'flex',
+    flexShrink: 0,
+    gap: '4px',
+    alignItems: 'center',
+    height: sidebarRow.toolbarHeight,
+    paddingInlineStart: sidebarRow.toolbarPaddingInlineStart,
+    paddingInlineEnd: sidebarRow.toolbarPaddingInlineEnd,
+  },
+  search: { flex: '1', minWidth: '0' },
+  skeleton: {
+    paddingBlockStart: sidebarRow.paneBlockStart,
+    paddingBlockEnd: sidebarRow.paneBlockEnd,
+    paddingInline: sidebarRow.paneInline,
+  },
+  truncated: {
+    flexShrink: 0,
+    paddingBlock: '4px',
+    paddingInline: densityTokens['--lobe-density-content-gap'],
+    borderBlockStartWidth: '1px',
+    borderBlockStartStyle: 'solid',
+    borderBlockStartColor: cssVar.colorBorderSecondary,
+    fontSize: '11px',
+    color: cssVar.colorTextTertiary,
+  },
+  statusBar: {
+    display: 'flex',
+    flexShrink: 0,
+    gap: '8px',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingBlock: '6px',
+    paddingInline: densityTokens['--lobe-density-content-gap'],
+    borderBlockStartWidth: '1px',
+    borderBlockStartStyle: 'solid',
+    borderBlockStartColor: cssVar.colorBorderSecondary,
+    backgroundColor: cssVar.colorFillQuaternary,
+    backgroundImage: 'none',
+    fontSize: '12px',
+    color: cssVar.colorTextSecondary,
+  },
+  statusLabel: {
+    overflow: 'hidden',
+    display: 'flex',
+    flex: '1',
+    gap: '6px',
+    alignItems: 'center',
+    minWidth: '0',
+  },
+  statusLabelText: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+});
 
-    flex: 1;
-    min-height: 0;
-  `,
-  subheader: css`
-    display: flex;
-    flex-shrink: 0;
-    gap: 4px;
-    align-items: center;
-
-    padding-block: 6px 8px;
-    padding-inline: 12px;
-  `,
-  search: css`
-    flex: 1;
-    min-width: 0;
-  `,
-}));
-
-const stripTrailingSlash = (value: string) => (value.endsWith('/') ? value.slice(0, -1) : value);
-
-const IGNORED_FILE_OPACITY_CSS = `
-[data-item-git-status='ignored'] > :where(
-  [data-item-section='icon'],
-  [data-item-section='content'],
-  [data-item-section='decoration'],
-  [data-item-section='git']
-) {
-  opacity: 0.7;
-}`;
-const FILE_TREE_UNSAFE_CSS = [
-  FOLDER_ICON_CSS,
-  HIDE_POINTER_FOCUS_RING_CSS,
-  IGNORED_FILE_OPACITY_CSS,
-].join('\n');
 const FILE_SEARCH_DEBOUNCE_MS = 180;
 const PROJECT_FILE_TREE_SEARCH_LIMIT = 200;
-// Relative file paths cannot contain NUL, so this synthetic id cannot collide with an indexed entry.
-const PROJECT_ROOT_NODE_ID = '\0project-root';
 
 type FileViewMode = 'project' | 'changes';
+
+const NO_DIRTY_FILE_PATHS: Set<string> = new Set();
 
 const getProjectRootName = (root: string) => {
   const normalizedRoot = root.replace(/[\\/]+$/, '');
   return normalizedRoot.split(/[\\/]/).pop() || root;
-};
-
-const getParentRelativePath = (relativePath: string): string | null => {
-  const cleaned = stripTrailingSlash(relativePath);
-  const idx = cleaned.lastIndexOf('/');
-  if (idx < 0) return null;
-  return `${cleaned.slice(0, idx)}/`;
 };
 
 const buildTreeNodes = (
@@ -157,15 +232,6 @@ const buildIgnoredGitStatusEntries = (entries: ProjectFileIndexEntry[]): GitStat
 const prefixGitStatusPaths = (entries: GitStatusEntry[], rootName: string): GitStatusEntry[] =>
   entries.map((entry) => ({ ...entry, path: `${rootName}/${entry.path}` }));
 
-const getAncestorIds = (filePath: string): string[] => {
-  const segments = filePath.split('/');
-  const ancestors: string[] = [];
-  for (let i = 1; i < segments.length; i++) {
-    ancestors.push(segments.slice(0, i).join('/') + '/');
-  }
-  return ancestors;
-};
-
 interface FilesSearchBarProps {
   onClose: () => void;
   onDebouncedChange: (query: string) => void;
@@ -190,7 +256,7 @@ const FilesSearchBar = memo<FilesSearchBarProps>(({ onClose, onDebouncedChange }
   return (
     <Input
       placeholder={t('workingPanel.files.searchPlaceholder')}
-      prefix={<Icon icon={SearchIcon} size={13} />}
+      prefix={<Icon icon={SearchIcon} size={ICON_SIZE.xs} />}
       ref={inputRef}
       size={'small'}
       style={{ width: '100%' }}
@@ -219,430 +285,644 @@ const FilesSearchBar = memo<FilesSearchBarProps>(({ onClose, onDebouncedChange }
 
 FilesSearchBar.displayName = 'FilesSearchBar';
 
-const Files = memo<FilesProps>(({ deviceId, workingDirectory }) => {
+const SandboxExpiredCloudAction = () => {
   const { t } = useTranslation('chat');
-  const isRemote = !!deviceId;
-  const { data, isLoading } = useProjectFiles(deviceId, workingDirectory);
-  const { data: gitFiles } = useGitWorkingTreeFiles(
-    deviceId,
-    workingDirectory,
-    data?.source === 'git',
-  );
-  const projectSource = data?.source;
-  const projectRoot = data?.root ?? workingDirectory;
-
-  const entries = useMemo(() => data?.entries ?? [], [data]);
-  const [viewMode, setViewMode] = useState<FileViewMode>('project');
-  const [hideIgnored, setHideIgnored] = useState(false);
-  const [searchExpanded, setSearchExpanded] = useState(false);
-  const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [searchEntries, setSearchEntries] = useState<ProjectFileIndexEntry[] | undefined>();
-  const [isSearching, setIsSearching] = useState(false);
-  const projectRootName = getProjectRootName(projectRoot);
-  const normalizedDebouncedQuery = debouncedQuery.trim();
-  const isFiltering = normalizedDebouncedQuery.length > 0;
-  const changedOnly = viewMode === 'changes';
-  const hasDisplayFilter = isFiltering || changedOnly || hideIgnored;
-  const workingTreeGitStatus = useMemo(() => buildGitStatusEntries(gitFiles), [gitFiles]);
-  const dirtyFilePaths = useMemo(
-    () => new Set(workingTreeGitStatus.map((entry) => entry.path)),
-    [workingTreeGitStatus],
-  );
-  const displayEntries = useMemo(() => {
-    const indexedEntries = isFiltering ? (searchEntries ?? []) : entries;
-    const entriesWithDeleted = mergeMissingDeletedEntries(
-      indexedEntries,
-      isFiltering ? [] : (gitFiles?.deleted ?? []),
-      projectRoot,
-    );
-    const visibleEntries = entriesWithDeleted.filter((entry) => !isExcludedProjectFileEntry(entry));
-
-    return filterProjectFileEntries(visibleEntries, dirtyFilePaths, {
-      changedOnly,
-      hideIgnored,
-    });
-  }, [
-    changedOnly,
-    dirtyFilePaths,
-    entries,
-    gitFiles?.deleted,
-    hideIgnored,
-    isFiltering,
-    projectRoot,
-    searchEntries,
-  ]);
-  const nodes = useMemo(
-    () => buildTreeNodes(displayEntries, projectRootName),
-    [displayEntries, projectRootName],
-  );
-  const gitStatus = useMemo(
-    () =>
-      prefixGitStatusPaths(
-        [...buildIgnoredGitStatusEntries(displayEntries), ...workingTreeGitStatus],
-        projectRootName,
-      ),
-    [displayEntries, projectRootName, workingTreeGitStatus],
-  );
-  // Pre-expand top-level directories so the user sees something useful on first
-  // paint without having to click through every folder.
-  const defaultExpandedIds = useMemo(
-    () =>
-      nodes
-        .filter(
-          (node) =>
-            node.id === PROJECT_ROOT_NODE_ID || (node.isFolder && (isFiltering || changedOnly)),
-        )
-        .map((node) => node.id),
-    [changedOnly, isFiltering, nodes],
-  );
-  const treeStyleVars = useMemo(
-    () => getExplorerTreeStyleVars({ reserveChevronSlot: nodes.some((node) => node.isFolder) }),
-    [nodes],
-  );
-
-  const [expandedIds, setExpandedIds] = useState<string[]>([]);
-
-  useEffect(() => {
-    setViewMode('project');
-  }, [deviceId, workingDirectory]);
-
-  useEffect(() => {
-    if (projectSource && projectSource !== 'git') setViewMode('project');
-  }, [projectSource]);
-
-  useEffect(() => {
-    if (!normalizedDebouncedQuery) {
-      setIsSearching(false);
-      setSearchEntries(undefined);
-      return;
-    }
-
-    let cancelled = false;
-    setIsSearching(true);
-    setSearchEntries(undefined);
-
-    void Promise.resolve(
-      projectFileService.searchProjectFiles({
-        changedOnly,
-        deviceId,
-        excludeIgnored: hideIgnored,
-        limit: PROJECT_FILE_TREE_SEARCH_LIMIT,
-        query: normalizedDebouncedQuery,
-        scope: workingDirectory,
-      }),
-    )
-      .then((result) => {
-        if (cancelled) return;
-        setSearchEntries(result?.entries ?? []);
-      })
-      .catch((error) => {
-        if (cancelled) return;
-        console.error('[Files] Failed to search project files:', error);
-        setSearchEntries([]);
-      })
-      .finally(() => {
-        if (!cancelled) setIsSearching(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [changedOnly, deviceId, hideIgnored, normalizedDebouncedQuery, workingDirectory]);
-
-  // Skip resyncs when defaultExpandedIds is structurally unchanged so the user's expansions survive re-renders.
-  const prevDefaultRef = useRef<string[]>([]);
-  useEffect(() => {
-    const next = defaultExpandedIds.join('\0');
-    const prev = prevDefaultRef.current.join('\0');
-    if (next === prev) return;
-    prevDefaultRef.current = defaultExpandedIds;
-    setExpandedIds(defaultExpandedIds);
-  }, [defaultExpandedIds]);
-
-  const treeRef = useRef<ExplorerTreeHandle>(null);
-
-  const handleCollapseAll = useCallback(() => {
-    treeRef.current?.setExpanded([]);
-    setExpandedIds([]);
-  }, []);
-
-  const viewItems = useMemo(
-    () => [
-      {
-        extra: viewMode === 'project' ? <CheckIcon size={14} /> : undefined,
-        icon: <FolderTreeIcon size={14} />,
-        key: 'project',
-        label: t('workingPanel.files.views.project'),
-        onClick: () => setViewMode('project'),
-      },
-      {
-        disabled: data?.source !== 'git',
-        extra: viewMode === 'changes' ? <CheckIcon size={14} /> : undefined,
-        icon: <GitCompareArrowsIcon size={14} />,
-        key: 'changes',
-        label: t('workingPanel.files.views.changes'),
-        onClick: () => setViewMode('changes'),
-      },
-    ],
-    [data?.source, t, viewMode],
-  );
-
-  const filterItems = useMemo(
-    () => [
-      {
-        checked: hideIgnored,
-        key: 'hide-ignored',
-        label: t('workingPanel.files.filters.hideIgnored'),
-        onCheckedChange: setHideIgnored,
-        type: 'checkbox' as const,
-      },
-    ],
-    [hideIgnored, t],
-  );
-
-  useEffect(() => {
-    if (!isFiltering) return;
-    treeRef.current?.setExpanded(defaultExpandedIds);
-  }, [defaultExpandedIds, isFiltering]);
-
-  const revealRequest = useGlobalStore((s) => s.status.workingSidebarRevealRequest);
-  const openWorkingSidebar = useGlobalStore((s) => s.openWorkingSidebar);
-
-  useEffect(() => {
-    if (!revealRequest) return;
-    const { path, nonce: _nonce } = revealRequest;
-
-    const nodeIds = new Set(nodes.map((n) => n.id));
-    if (!nodeIds.has(path)) return;
-
-    const ancestors = [PROJECT_ROOT_NODE_ID, ...getAncestorIds(path)];
-    const nextExpanded = Array.from(new Set([...expandedIds, ...ancestors]));
-    treeRef.current?.setExpanded(nextExpanded);
-    treeRef.current?.select(path);
-    treeRef.current?.focus(path);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revealRequest?.nonce, nodes]);
-
-  const openLocalFile = useChatStore((s) => s.openLocalFile);
-  const { canOfferFile, publishFile } = usePublishWorkspaceHtmlFromFile({
-    deviceId,
-    workingDirectory: projectRoot,
-  });
-
-  const openNode = useCallback(
-    (node: ExplorerTreeNode<ProjectFileIndexEntry>) => {
-      if (!node.data) return;
-      if (node.isFolder) {
-        if (isRemote) return;
-
-        void localFileService.openLocalFileOrFolder(node.data.path, true);
-        return;
-      }
-      openLocalFile({ deviceId, filePath: node.data.path, workingDirectory: projectRoot });
-    },
-    [deviceId, isRemote, openLocalFile, projectRoot],
-  );
-
-  const handleNodeClick = useCallback(
-    (node: ExplorerTreeNode<ProjectFileIndexEntry>) => {
-      // Folders expand via the tree; files open in the preview panel.
-      if (node.isFolder) return;
-      openNode(node);
-    },
-    [openNode],
-  );
-
-  // Dragging a row into the chat input inserts a `<localFile />` mention instead
-  // of uploading it. We stamp a custom MIME on dragstart; the input's
-  // useWorkspaceFileDrop reads it. The panel has no onMove, so overriding the
-  // drag effect here can't disturb any internal reorder behaviour.
-  const handleNodeDragStart = useCallback(
-    (node: ExplorerTreeNode<ProjectFileIndexEntry>, event: DragEvent<HTMLElement>) => {
-      if (!node.data) return;
-      startWorkspaceFileDrag(event, {
-        isDirectory: !!node.isFolder,
-        name: node.data.name,
-        path: node.data.path,
-      });
-    },
-    [],
-  );
-
-  const getContextMenuItems = useCallback(
-    (node: ExplorerTreeNode<ProjectFileIndexEntry>): NativeContextMenuItem[] => {
-      if (!node.data) return [];
-
-      const { path, relativePath } = node.data;
-      const isDirty = dirtyFilePaths.has(relativePath);
-      const items: NativeContextMenuItem[] = [];
-
-      if (!isRemote) {
-        items.push({
-          key: 'open',
-          label: t('workingPanel.files.open'),
-          onClick: () => openNode(node),
-        });
-      }
-
-      if (canOfferFile(path, !!node.isFolder)) {
-        items.push({
-          key: 'publish',
-          label: t('workingPanel.localFile.publish.action'),
-          sfSymbol: 'square.and.arrow.up',
-          onClick: () => {
-            void publishFile(path);
-          },
-        });
-      }
-
-      if (!isRemote) {
-        items.push(
-          { key: 'divider-reveal', type: 'divider' as const },
-          {
-            key: 'show-in-system',
-            label: t('workingPanel.files.showInSystem'),
-            onClick: () => void localFileService.openFileFolder(path),
-          },
-        );
-      }
-
-      if (isDirty) {
-        items.push({
-          key: 'show-in-review',
-          label: t('workingPanel.files.showInReview'),
-          onClick: () => openWorkingSidebar('review'),
-        });
-      }
-
-      if (items.length > 0) {
-        items.push({ key: 'divider-copy', type: 'divider' as const });
-      }
-
-      items.push(
-        {
-          key: 'copy-absolute-path',
-          label: t('workingPanel.files.copyAbsolutePath'),
-          onClick: async () => {
-            await copyToClipboard(path);
-            toast.success(t('workingPanel.review.copied'));
-          },
-          sfSymbol: 'doc.on.doc',
-        },
-        {
-          key: 'copy-relative-path',
-          label: t('workingPanel.files.copyRelativePath'),
-          onClick: async () => {
-            await copyToClipboard(relativePath);
-            toast.success(t('workingPanel.review.copied'));
-          },
-          sfSymbol: 'doc.on.doc',
-        },
-      );
-
-      return items;
-    },
-    [canOfferFile, dirtyFilePaths, isRemote, openNode, openWorkingSidebar, publishFile, t],
-  );
-
-  const isEmpty = displayEntries.length === 0;
-
-  if (!data && isLoading) {
-    return (
-      <Center flex={1}>
-        <NeuralNetworkLoading size={48} />
-      </Center>
-    );
-  }
+  const navigate = useWorkspaceAwareNavigate();
+  const activeAgentId = useAgentStore((s) => s.activeAgentId);
 
   return (
-    <Flexbox height={'100%'} style={{ overflow: 'hidden' }} width={'100%'}>
-      <div className={styles.subheader}>
-        {searchExpanded ? (
-          <div className={styles.search}>
-            <FilesSearchBar
-              onClose={() => setSearchExpanded(false)}
-              onDebouncedChange={setDebouncedQuery}
-            />
-          </div>
-        ) : (
-          <>
-            <DropdownMenu items={viewItems} placement={'bottomLeft'}>
-              <Button
-                icon={viewMode === 'project' ? FolderTreeIcon : GitCompareArrowsIcon}
-                size={'small'}
-                style={{ maxWidth: 'calc(100% - 84px)' }}
-                title={t('workingPanel.files.views.title')}
-                type={'text'}
-              >
-                {t(
-                  viewMode === 'project'
-                    ? 'workingPanel.files.views.project'
-                    : 'workingPanel.files.views.changes',
-                )}
-                <ChevronDownIcon size={12} />
-              </Button>
-            </DropdownMenu>
-            <div style={{ flex: 1 }} />
-          </>
-        )}
-        {!searchExpanded && (
-          <ActionIcon
-            icon={SearchIcon}
-            size={'small'}
-            title={t('workingPanel.files.search')}
-            onClick={() => setSearchExpanded(true)}
-          />
-        )}
-        <DropdownMenu items={filterItems} placement={'bottomRight'}>
-          <ActionIcon
-            active={hideIgnored}
-            icon={ListFilterIcon}
-            size={'small'}
-            title={t('workingPanel.files.filters.title')}
-          />
-        </DropdownMenu>
-        <ActionIcon
-          disabled={nodes.length === 0}
-          icon={FoldVerticalIcon}
-          size={'small'}
-          title={t('workingPanel.files.collapseAll')}
-          onClick={handleCollapseAll}
-        />
-      </div>
-      {isEmpty && isFiltering && isSearching ? (
-        <Center flex={1}>
-          <NeuralNetworkLoading size={32} />
-        </Center>
-      ) : isEmpty ? (
-        <Center flex={1} gap={8} paddingBlock={24}>
+    <Button
+      icon={<Icon icon={CloudIcon} />}
+      variant={'primary'}
+      onClick={() =>
+        navigate(
+          activeAgentId
+            ? buildAgentProfileTabPath(activeAgentId, 'environment')
+            : '/settings/devices',
+        )
+      }
+    >
+      {t('workingPanel.files.sandbox.switchToCloud')}
+    </Button>
+  );
+};
+
+const FilesRouterNavigateSync = memo<{
+  onNavigateRef: MutableRefObject<(path: string) => void>;
+}>(({ onNavigateRef }) => {
+  const navigate = useWorkspaceAwareNavigate();
+  useEffect(() => {
+    onNavigateRef.current = (path: string) => navigate(path);
+  }, [navigate, onNavigateRef]);
+  return null;
+});
+
+FilesRouterNavigateSync.displayName = 'FilesRouterNavigateSync';
+
+const Files = memo<FilesProps>(
+  ({ deviceId, sandboxEphemeral, sandboxInstanceId, sandboxTopicId, workingDirectory }) => {
+    const { t } = useTranslation('chat');
+    const inRouter = useInRouterContext();
+    const navigateRef = useRef<(path: string) => void>((path) => {
+      window.location.assign(path);
+    });
+    // Nothing here runs on this machine's filesystem: a remote device and the
+    // sandbox both answer over the network, and neither can be handed to Electron
+    // to reveal in a file manager.
+    const isSandbox = !!sandboxTopicId || !!sandboxInstanceId;
+    const {
+      git: { data: gitFiles, error: gitError, mutate: revalidateGit },
+      project: { data, error, isLoading, isValidating, mutate: revalidateProject },
+    } = useFilesTreeSources(deviceId, workingDirectory, {
+      ephemeral: sandboxEphemeral,
+      instanceId: sandboxInstanceId,
+      topicId: sandboxTopicId,
+    });
+    const { data: devices, isConfirmed: deviceConfirmed } = useDeviceList();
+    const device = deviceId ? devices?.find((item) => item.deviceId === deviceId) : undefined;
+    const wake = useManagedDeviceWake(deviceId && !isSandbox ? deviceId : '', { autoWake: false });
+    const { retry: wakeDevice, sleeping: deviceSleeping, status: wakeStatus } = wake;
+    const { reportActivity } = useManagedDeviceActivity(
+      deviceId && !isSandbox ? deviceId : undefined,
+    );
+    const wasDeviceOnlineRef = useRef<boolean | undefined>(device?.online);
+
+    useEffect(() => {
+      const wasOnline = wasDeviceOnlineRef.current;
+      wasDeviceOnlineRef.current = device?.online;
+      if (wasOnline === false && device?.online === true) {
+        void revalidateProject();
+        void revalidateGit();
+      }
+    }, [device?.online, revalidateGit, revalidateProject]);
+    const density = useDensityTokens();
+    const projectSource = data?.source;
+    const projectRoot = data?.root ?? workingDirectory;
+
+    const entries = useMemo(() => data?.entries ?? [], [data]);
+    const [viewMode, setViewMode] = useState<FileViewMode>('project');
+    const [hideIgnored, setHideIgnored] = useState(false);
+    const [searchExpanded, setSearchExpanded] = useState(false);
+    const [debouncedQuery, setDebouncedQuery] = useState('');
+    const [expandedIds, setExpandedIds] = useState<string[]>([]);
+    const projectRootName = getProjectRootName(projectRoot);
+    const normalizedDebouncedQuery = debouncedQuery.trim();
+    const isFiltering = normalizedDebouncedQuery.length > 0;
+    // The buttons flip on `viewMode` at once; the tree, which a view change
+    // rebuilds from scratch, follows in a deferred render so the click never
+    // waits on it.
+    const changedOnly = useDeferredValue(viewMode) === 'changes';
+    const hasDisplayFilter = isFiltering || changedOnly || hideIgnored;
+    const workingTreeGitStatus = useMemo(() => buildGitStatusEntries(gitFiles), [gitFiles]);
+    const dirtyFilePaths = useMemo(
+      () => new Set(workingTreeGitStatus.map((entry) => entry.path)),
+      [workingTreeGitStatus],
+    );
+    // The index delivers fully git-ignored folders as childless collapsed rows;
+    // their children stream in here as the user expands them.
+    const {
+      children: collapsedChildren,
+      invalidate: invalidateCollapsedChildren,
+      truncatedCount,
+    } = useCollapsedDirectoryChildren({
+      deviceId,
+      entries,
+      expandedIds,
+      projectRoot,
+    });
+    // The sandbox index arrives whole, so matching it here costs one pass and
+    // needs no third search transport. Matching on the path, not the name,
+    // keeps `reports/q3` finding the file inside `reports`.
+    const sandboxMatches = useMemo(() => {
+      if (!isSandbox || !normalizedDebouncedQuery) return undefined;
+      const needle = normalizedDebouncedQuery.toLowerCase();
+
+      return entries
+        .filter((entry) => !entry.isDirectory && entry.relativePath.toLowerCase().includes(needle))
+        .slice(0, PROJECT_FILE_TREE_SEARCH_LIMIT);
+    }, [entries, isSandbox, normalizedDebouncedQuery]);
+
+    // Everything else searches over the wire. Through SWR rather than an
+    // effect, so the query is deduped and cached — and, more to the point, so
+    // it stops re-firing every time the file index refreshes, which an effect
+    // reading `entries` did on each poll.
+    const { data: remoteMatches, isLoading: isSearchingRemote } = useClientDataSWR(
+      isSandbox || !normalizedDebouncedQuery
+        ? null
+        : [
+            'project-file-search',
+            deviceId,
+            workingDirectory,
+            normalizedDebouncedQuery,
+            changedOnly,
+            hideIgnored,
+          ],
+      () =>
+        projectFileService
+          .searchProjectFiles({
+            changedOnly,
+            deviceId,
+            excludeIgnored: hideIgnored,
+            limit: PROJECT_FILE_TREE_SEARCH_LIMIT,
+            query: normalizedDebouncedQuery,
+            scope: workingDirectory,
+          })
+          .then((result) => result?.entries ?? [])
+          .catch((error) => {
+            console.error('[Files] Failed to search project files:', error);
+            return [] as ProjectFileIndexEntry[];
+          }),
+    );
+
+    const searchEntries = isSandbox ? sandboxMatches : remoteMatches;
+    const isSearching = !isSandbox && !!normalizedDebouncedQuery && isSearchingRemote;
+
+    const baseEntries = useMemo(() => {
+      const indexedEntries = isFiltering
+        ? (searchEntries ?? [])
+        : [...entries, ...collapsedChildren];
+      const entriesWithDeleted = mergeMissingDeletedEntries(
+        indexedEntries,
+        isFiltering ? [] : (gitFiles?.deleted ?? []),
+        projectRoot,
+      );
+
+      return entriesWithDeleted.filter((entry) => !isExcludedProjectFileEntry(entry));
+    }, [collapsedChildren, entries, gitFiles?.deleted, isFiltering, projectRoot, searchEntries]);
+    // The two views keep separate entries and nodes, so the project tree
+    // survives a visit to Changes: switching back hands the tree the very same
+    // nodes array, which it recognises instead of normalising every path again.
+    const projectEntries = useMemo(
+      () =>
+        filterProjectFileEntries(baseEntries, NO_DIRTY_FILE_PATHS, {
+          changedOnly: false,
+          hideIgnored,
+        }),
+      [baseEntries, hideIgnored],
+    );
+    const changesEntries = useMemo(
+      () =>
+        changedOnly
+          ? filterProjectFileEntries(baseEntries, dirtyFilePaths, {
+              changedOnly: true,
+              hideIgnored,
+            })
+          : undefined,
+      [baseEntries, changedOnly, dirtyFilePaths, hideIgnored],
+    );
+    const displayEntries = changesEntries ?? projectEntries;
+    const projectNodes = useMemo(
+      () => buildTreeNodes(projectEntries, projectRootName),
+      [projectEntries, projectRootName],
+    );
+    const changesNodes = useMemo(
+      () => (changesEntries ? buildTreeNodes(changesEntries, projectRootName) : undefined),
+      [changesEntries, projectRootName],
+    );
+    const nodes = changesNodes ?? projectNodes;
+    const gitStatus = useMemo(
+      () =>
+        prefixGitStatusPaths(
+          [...buildIgnoredGitStatusEntries(displayEntries), ...workingTreeGitStatus],
+          projectRootName,
+        ),
+      [displayEntries, projectRootName, workingTreeGitStatus],
+    );
+    // Pre-expand top-level directories so the user sees something useful on first
+    // paint without having to click through every folder.
+    const defaultExpandedIds = useMemo(
+      () =>
+        nodes
+          .filter(
+            (node) =>
+              node.id === PROJECT_ROOT_NODE_ID || (node.isFolder && (isFiltering || changedOnly)),
+          )
+          .map((node) => node.id),
+      [changedOnly, isFiltering, nodes],
+    );
+    const treeStyleVars = useMemo(
+      () =>
+        getExplorerTreeStyleVars({
+          reserveChevronSlot: nodes.some((node) => node.isFolder),
+          rowGap: density.gap,
+        }),
+      [density.gap, nodes],
+    );
+
+    useEffect(() => {
+      setViewMode('project');
+    }, [deviceId, workingDirectory]);
+
+    useEffect(() => {
+      if (projectSource && projectSource !== 'git') setViewMode('project');
+    }, [projectSource]);
+
+    // Skip resyncs when defaultExpandedIds is structurally unchanged so the user's expansions survive re-renders.
+    const prevDefaultRef = useRef<string[]>([]);
+    useEffect(() => {
+      const next = defaultExpandedIds.join('\0');
+      const prev = prevDefaultRef.current.join('\0');
+      if (next === prev) return;
+      prevDefaultRef.current = defaultExpandedIds;
+      setExpandedIds(defaultExpandedIds);
+    }, [defaultExpandedIds]);
+
+    const treeRef = useRef<ExplorerTreeHandle>(null);
+
+    const handleCollapseAll = useCallback(() => {
+      treeRef.current?.setExpanded([]);
+      setExpandedIds([]);
+    }, []);
+
+    useEffect(() => {
+      if (!isFiltering) return;
+      treeRef.current?.setExpanded(defaultExpandedIds);
+    }, [defaultExpandedIds, isFiltering]);
+
+    const revealRequest = useGlobalStore((s) => s.status.workingSidebarRevealRequest);
+
+    useEffect(() => {
+      if (!revealRequest) return;
+      const { path, nonce: _nonce } = revealRequest;
+
+      const nodeIds = new Set(nodes.map((n) => n.id));
+      if (!nodeIds.has(path)) return;
+
+      const ancestors = [PROJECT_ROOT_NODE_ID, ...getAncestorIds(path)];
+      const nextExpanded = Array.from(new Set([...expandedIds, ...ancestors]));
+      treeRef.current?.setExpanded(nextExpanded);
+      treeRef.current?.select(path);
+      treeRef.current?.focus(path);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [revealRequest?.nonce, nodes]);
+
+    const clearDisplayFilter = useCallback(() => {
+      setSearchExpanded(false);
+      setDebouncedQuery('');
+      setViewMode('project');
+      setHideIgnored(false);
+    }, []);
+    const knownEntries = useMemo(
+      () => [...entries, ...collapsedChildren],
+      [collapsedChildren, entries],
+    );
+    const deletedPaths = useMemo(() => new Set(gitFiles?.deleted ?? []), [gitFiles?.deleted]);
+    const actions = useFileTreeActions({
+      deletedPaths,
+      deviceId,
+      dirtyFilePaths,
+      expandedIds,
+      hasDisplayFilter,
+      invalidateCollapsedChildren,
+      knownEntries,
+      nodes,
+      onClearDisplayFilter: clearDisplayFilter,
+      onCollapseAll: handleCollapseAll,
+      projectRoot,
+      sandboxEphemeral,
+      sandboxInstanceId,
+      sandboxTopicId,
+      treeRef,
+      workingDirectory,
+    });
+
+    // Tree-level actions live behind "…" so the header keeps room: creating at
+    // the project root, refresh, then the ignored-files filter.
+    const moreItems = useMemo(
+      () => [
+        // Absent for a read-only tree (a persistent sandbox instance), whose
+        // files the mutation helpers cannot reach.
+        ...(actions.startCreateFromHeader
+          ? [
+              {
+                icon: <FilePlusIcon size="1em" />,
+                key: 'new-file',
+                label: t('workingPanel.files.actions.newFile'),
+                onClick: () => actions.startCreateFromHeader?.('file'),
+              },
+              {
+                icon: <FolderPlusIcon size="1em" />,
+                key: 'new-folder',
+                label: t('workingPanel.files.actions.newFolder'),
+                onClick: () => actions.startCreateFromHeader?.('folder'),
+              },
+              { key: 'divider-refresh', type: 'divider' as const },
+            ]
+          : []),
+        // Refreshing a sleeping machine's tree means waking it, which costs device
+        // time: the item says so instead of waking behind a "Refresh" label. When
+        // a wake was refused for quota or funds, offer the same upgrade route as
+        // the empty state and footer bar instead of re-sending a doomed wake RPC.
+        ...(wakeStatus === 'failed' && wake.refusal
+          ? [
+              {
+                disabled: !inRouter,
+                icon: <CloudOffIcon size="1em" />,
+                key: 'refresh',
+                label: t('heteroAgent.executionTarget.wakeUpgradeAction'),
+                onClick: () => navigateRef.current(MANAGED_DEVICE_USAGE_PATH),
+              },
+            ]
+          : deviceSleeping || wakeStatus === 'failed' || wakeStatus === 'starting'
+            ? [
+                {
+                  icon: <CloudIcon size="1em" />,
+                  key: 'refresh',
+                  label: t('workingPanel.files.cloudSleeping.wakeAction'),
+                  onClick: () => wakeDevice(),
+                },
+              ]
+            : [
+                {
+                  disabled: actions.refreshing || wakeStatus === 'waking',
+                  icon: <RotateCwIcon size="1em" />,
+                  key: 'refresh',
+                  label: t('workingPanel.files.actions.refresh'),
+                  onClick: () => void actions.refresh(),
+                },
+              ]),
+        { key: 'divider-filters', type: 'divider' as const },
+        {
+          checked: hideIgnored,
+          key: 'hide-ignored',
+          label: t('workingPanel.files.filters.hideIgnored'),
+          onCheckedChange: setHideIgnored,
+          type: 'checkbox' as const,
+        },
+      ],
+      [actions, deviceSleeping, hideIgnored, inRouter, t, wake.refusal, wakeDevice, wakeStatus],
+    );
+
+    const isEmpty = displayEntries.length === 0;
+    // A large project's saved tree keeps only its shallowest entries. Its own
+    // refresh replaces it within moments; only when that refresh is not running
+    // (it failed, or has not been retried) is the partial tree worth flagging.
+    const showsPartialIndex = isPersistedPartialIndex(data) && !isValidating;
+    // A restored tree / overlay is painted before the host answers again. When
+    // that refresh fails (or `getProjectFileIndex` returns null while offline)
+    // the saved view stays on screen, so it must say that it could not be
+    // revalidated instead of reading as the current directory.
+    const showsRefreshFailure =
+      !!data &&
+      Boolean(
+        error ||
+        gitError ||
+        (deviceId && !isSandbox && deviceConfirmed && device && !device.online),
+      );
+    const emptyStateKind = resolveFilesEmptyState({
+      device,
+      deviceConfirmed,
+      deviceId: isSandbox ? undefined : deviceId,
+      hasDisplayFilter,
+      hasError: Boolean(error),
+      wake,
+    });
+    const footerNoticeKind = resolveFilesFooterNotice({
+      dataTruncated: Boolean(data?.truncated),
+      device,
+      deviceConfirmed,
+      deviceId: isSandbox ? undefined : deviceId,
+      folderTruncatedCount: truncatedCount,
+      hasEntries: !isEmpty || Boolean(actions.pendingCreate),
+      showsPartialIndex,
+      showsRefreshFailure,
+      wake,
+    });
+
+    if (!data && isLoading) {
+      return <SkeletonList compact className={stylex.props(styles.skeleton).className} rows={8} />;
+    }
+
+    // A temporary sandbox with no tree says why rather than showing an empty
+    // one: an empty tree after a recycle reads as "the agent wrote nothing".
+    if (data?.sandboxState) {
+      const expired = data.sandboxState === 'expired';
+      return (
+        <Center flex={1} height={'100%'} paddingBlock={24} paddingInline={16}>
           <Empty
-            icon={FileIcon}
+            action={expired && inRouter ? <SandboxExpiredCloudAction /> : undefined}
+            icon={expired ? TimerOffIcon : BoxIcon}
             description={t(
-              hasDisplayFilter ? 'workingPanel.files.noSearchResults' : 'workingPanel.files.empty',
+              expired
+                ? 'workingPanel.files.sandbox.expiredDesc'
+                : 'workingPanel.files.sandbox.notStartedDesc',
+            )}
+            title={t(
+              expired
+                ? 'workingPanel.files.sandbox.expired'
+                : 'workingPanel.files.sandbox.notStarted',
             )}
           />
         </Center>
-      ) : (
-        <div className={styles.tree} style={treeStyleVars}>
-          <ExplorerTree<ProjectFileIndexEntry>
-            iconsColored
-            defaultExpandedIds={defaultExpandedIds}
-            getContextMenuItems={getContextMenuItems}
-            gitStatus={gitStatus}
-            iconSet="complete"
-            nodes={nodes}
-            ref={treeRef}
-            style={{ height: '100%' }}
-            unsafeCSS={FILE_TREE_UNSAFE_CSS}
-            onExpandedChange={setExpandedIds}
-            onNodeClick={handleNodeClick}
-            onNodeDragStart={handleNodeDragStart}
+      );
+    }
+
+    return (
+      <Flexbox
+        height={'100%'}
+        style={{ overflow: 'hidden' }}
+        width={'100%'}
+        onKeyDownCapture={reportActivity}
+        onPointerDownCapture={reportActivity}
+      >
+        {inRouter && <FilesRouterNavigateSync onNavigateRef={navigateRef} />}
+        <div {...stylex.props(styles.subheader)}>
+          {searchExpanded ? (
+            <div {...stylex.props(styles.search)}>
+              <FilesSearchBar
+                onClose={() => setSearchExpanded(false)}
+                onDebouncedChange={setDebouncedQuery}
+              />
+            </div>
+          ) : (
+            <>
+              <ActionIcon
+                active={viewMode === 'project'}
+                aria-pressed={viewMode === 'project'}
+                icon={FolderTreeIcon}
+                size={'small'}
+                title={t('workingPanel.files.views.project')}
+                onClick={() => setViewMode('project')}
+              />
+              <ActionIcon
+                active={viewMode === 'changes'}
+                aria-pressed={viewMode === 'changes'}
+                disabled={data?.source !== 'git'}
+                icon={GitCompareArrowsIcon}
+                size={'small'}
+                title={t('workingPanel.files.views.changes')}
+                onClick={() => setViewMode('changes')}
+              />
+              <div style={{ flex: 1 }} />
+            </>
+          )}
+          {!searchExpanded && (
+            <ActionIcon
+              icon={SearchIcon}
+              size={'small'}
+              title={t('workingPanel.files.search')}
+              onClick={() => setSearchExpanded(true)}
+            />
+          )}
+          <ActionIcon
+            disabled={nodes.length === 0}
+            icon={FoldVerticalIcon}
+            size={'small'}
+            title={t('workingPanel.files.collapseAll')}
+            onClick={handleCollapseAll}
           />
+          <DropdownMenu items={moreItems} placement={'bottomRight'}>
+            <ActionIcon
+              active={hideIgnored}
+              icon={EllipsisIcon}
+              loading={actions.refreshing}
+              size={'small'}
+              title={t('workingPanel.files.actions.more')}
+            />
+          </DropdownMenu>
         </div>
-      )}
-    </Flexbox>
-  );
-});
+        {isEmpty && isFiltering && isSearching ? (
+          <SkeletonList compact className={stylex.props(styles.skeleton).className} rows={4} />
+        ) : isEmpty && !actions.pendingCreate ? (
+          <Center flex={1} paddingBlock={24} paddingInline={16}>
+            {isManagedDeviceWakeStateKind(emptyStateKind) ? (
+              <ManagedDeviceWakeEmptyState
+                deviceName={wake.deviceName}
+                kind={emptyStateKind}
+                surface={'files'}
+                onRetry={wakeDevice}
+              />
+            ) : (
+              /* A failed read and an empty directory look identical once the tree
+                is empty, and they are not the same thing to act on: one is
+                "nothing here yet", the other is "we could not find out". Saying
+                the workspace is empty when the listing failed is the worse of the
+                two lies — it invites the user to conclude their files are gone. */
+              <Empty
+                icon={emptyStateKind === 'unreadable' ? FileWarningIcon : FileIcon}
+                description={t(
+                  emptyStateKind === 'unreadable'
+                    ? 'workingPanel.files.unreadable'
+                    : emptyStateKind === 'no-search-results'
+                      ? 'workingPanel.files.noSearchResults'
+                      : 'workingPanel.files.empty',
+                )}
+              />
+            )}
+          </Center>
+        ) : (
+          <div className={stylex.props(styles.tree).className} style={treeStyleVars}>
+            <ExplorerTree<ProjectFileIndexEntry>
+              iconsColored
+              canDrag={actions.canDrag}
+              canDrop={actions.canDrop}
+              canRename={actions.canRename}
+              defaultExpandedIds={defaultExpandedIds}
+              getBlankContextMenuItems={actions.getBlankContextMenuItems}
+              getContextMenuItems={actions.getContextMenuItems}
+              gitStatus={gitStatus}
+              iconSet="complete"
+              itemHeight={density.treeItemHeight}
+              nodes={nodes}
+              ref={treeRef}
+              style={{ height: '100%' }}
+              unsafeCSS={FILE_TREE_UNSAFE_CSS}
+              validateName={actions.validateName}
+              onCommitCreate={actions.onCommitCreate}
+              onCommitRename={actions.onCommitRename}
+              onExpandedChange={setExpandedIds}
+              onMove={actions.onMove}
+              onNodeClick={actions.handleNodeClick}
+              onNodeDragStart={actions.handleNodeDragStart}
+              onTreeKeyDown={actions.handleTreeKeyDown}
+            />
+          </div>
+        )}
+        {footerNoticeKind === 'cloud-waking' ? (
+          <div {...stylex.props(styles.statusBar)}>
+            <div {...stylex.props(styles.statusLabel)}>
+              <Icon spin icon={LoaderCircleIcon} />
+              <span {...stylex.props(styles.statusLabelText)}>
+                {t('workingPanel.files.cloudSleeping.wakingNotice')}
+              </span>
+            </div>
+          </div>
+        ) : footerNoticeKind === 'cloud-wake-refused-funds' ||
+          footerNoticeKind === 'cloud-wake-refused-quota' ? (
+          <div {...stylex.props(styles.statusBar)}>
+            <div {...stylex.props(styles.statusLabel)}>
+              <Icon icon={CloudOffIcon} />
+              <span {...stylex.props(styles.statusLabelText)}>
+                {t(
+                  footerNoticeKind === 'cloud-wake-refused-funds'
+                    ? 'heteroAgent.executionTarget.wakeNoDeviceTime'
+                    : 'heteroAgent.executionTarget.wakeRunningLimit',
+                )}
+              </span>
+            </div>
+            {inRouter && <CloudWakeUpgradeAction size={'small'} variant={'outline'} />}
+          </div>
+        ) : footerNoticeKind === 'cloud-sleeping' ||
+          footerNoticeKind === 'cloud-wake-slow' ||
+          footerNoticeKind === 'cloud-wake-failed' ? (
+          <div {...stylex.props(styles.statusBar)}>
+            <div {...stylex.props(styles.statusLabel)}>
+              <Icon icon={footerNoticeKind === 'cloud-sleeping' ? CloudIcon : CloudOffIcon} />
+              <span {...stylex.props(styles.statusLabelText)}>
+                {t(
+                  footerNoticeKind === 'cloud-sleeping'
+                    ? 'workingPanel.files.cloudSleeping.cachedNotice'
+                    : footerNoticeKind === 'cloud-wake-slow'
+                      ? 'workingPanel.localFile.cloudWakeSlow.title'
+                      : 'workingPanel.localFile.cloudWakeFailed.title',
+                )}
+              </span>
+            </div>
+            <Button size={'small'} variant={'outline'} onClick={wakeDevice}>
+              {t('workingPanel.files.cloudSleeping.wakeAction')}
+            </Button>
+          </div>
+        ) : footerNoticeKind === 'device-offline' ? (
+          <div {...stylex.props(styles.statusBar)}>
+            <div {...stylex.props(styles.statusLabel)}>
+              <Icon icon={MonitorOffIcon} />
+              <span {...stylex.props(styles.statusLabelText)}>
+                {t('workingPanel.files.deviceOfflineNotice')}
+              </span>
+            </div>
+          </div>
+        ) : footerNoticeKind === 'refresh-failed' ? (
+          <div {...stylex.props(styles.statusBar)}>
+            <div {...stylex.props(styles.statusLabel)}>
+              <span {...stylex.props(styles.statusLabelText)}>
+                {t('workingPanel.files.refreshFailed')}
+              </span>
+            </div>
+            <ActionIcon
+              icon={RotateCwIcon}
+              loading={actions.refreshing}
+              size={12}
+              title={t('workingPanel.files.actions.refresh')}
+              onClick={() => void actions.refresh()}
+            />
+          </div>
+        ) : footerNoticeKind === 'partial-index' ? (
+          <div {...stylex.props(styles.truncated)}>
+            {t('workingPanel.files.partialIndexNotice')}
+          </div>
+        ) : footerNoticeKind === 'index-truncated' ? (
+          <div {...stylex.props(styles.truncated)}>
+            {t('workingPanel.files.indexTruncatedNotice')}
+          </div>
+        ) : (
+          footerNoticeKind === 'folder-truncated' && (
+            <div {...stylex.props(styles.truncated)}>{t('workingPanel.files.truncatedNotice')}</div>
+          )
+        )}
+      </Flexbox>
+    );
+  },
+);
 
 Files.displayName = 'AgentWorkingSidebarFiles';
 

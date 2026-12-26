@@ -1,11 +1,21 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import RowStatusIcons from '@/features/HomeSidebar/Body/Agent/List/Item/RowStatusIcons';
+
+import NavItem from './components/NavItem';
 import NavPanel from './index';
 import { NavPanelPortal } from './NavPanelPortal';
-import { clearNavPanelRegistry } from './registry';
+import {
+  clearNavPanelRegistry,
+  registerNavPanelContent,
+  unregisterNavPanelContent,
+} from './registry';
 import NavPanelShell from './Shell';
+import SideBarLayout from './SideBarLayout';
+
+const panelRender = vi.fn();
 
 let pathname = '/lobe-team/settings/general';
 
@@ -19,6 +29,7 @@ interface NavPanelDraggableMockProps {
     key: string;
     node: ReactNode;
   };
+  homeContent?: ReactNode;
 }
 
 const workspaceState: WorkspaceMock = {
@@ -37,11 +48,14 @@ vi.mock('@/business/client/hooks/useActiveWorkspaceSlug', () => ({
 }));
 
 vi.mock('./components/NavPanelDraggable', () => ({
-  NavPanelDraggable: ({ activeContent }: NavPanelDraggableMockProps) => (
-    <div data-nav-key={activeContent.key} data-testid="nav-panel">
-      {activeContent.node}
-    </div>
-  ),
+  NavPanelDraggable: ({ activeContent, homeContent }: NavPanelDraggableMockProps) => {
+    panelRender();
+    return (
+      <div data-has-home={!!homeContent} data-nav-key={activeContent.key} data-testid="nav-panel">
+        {activeContent.node}
+      </div>
+    );
+  },
 }));
 
 vi.mock('@/features/HomeSidebar/Content', () => ({
@@ -53,6 +67,27 @@ describe('NavPanel', () => {
     pathname = '/lobe-team/settings/general';
     clearNavPanelRegistry();
   });
+
+  it.each([false, true])(
+    'ignores unrelated registrations with active content present: %s',
+    (registered) => {
+      pathname = '/tasks';
+      const owner = Symbol('home');
+      if (registered) registerNavPanelContent('home', owner, <div>Original</div>);
+      render(<NavPanel />);
+      const before = panelRender.mock.calls.length;
+      const otherOwner = Symbol('discover');
+
+      act(() => registerNavPanelContent('discover', otherOwner, <div>Discover</div>));
+      act(() => unregisterNavPanelContent('discover', otherOwner));
+      expect(panelRender).toHaveBeenCalledTimes(before);
+
+      act(() => registerNavPanelContent('home', owner, <div>Updated</div>));
+      expect(screen.getByText('Updated')).toBeInTheDocument();
+      act(() => unregisterNavPanelContent('home', owner));
+      expect(screen.getByTestId('nav-sidebar-skeleton')).toBeInTheDocument();
+    },
+  );
 
   it('selects the route-owned entry instead of a concurrently registered Home entry', async () => {
     render(
@@ -74,8 +109,41 @@ describe('NavPanel', () => {
     expect(screen.queryByText('Home sidebar')).not.toBeInTheDocument();
   });
 
+  it('keeps handing the Home entry down while a route-owned panel is active', async () => {
+    const owner = Symbol('workspace-settings');
+    registerNavPanelContent('workspace-settings', owner, <div>Workspace settings sidebar</div>);
+    render(<NavPanel />);
+
+    expect(screen.getByTestId('nav-panel')).toHaveAttribute('data-has-home', 'false');
+
+    act(() => registerNavPanelContent('home', Symbol('home'), <div>Home sidebar</div>));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('nav-panel')).toHaveAttribute('data-has-home', 'true');
+    });
+    expect(screen.getByTestId('nav-panel')).toHaveAttribute('data-nav-key', 'workspace-settings');
+  });
+
   it('uses the Home entry for routes without a dedicated navigation panel', async () => {
     pathname = '/lobe-team/tasks';
+
+    render(
+      <>
+        <NavPanelPortal navKey="home">
+          <div>Home sidebar</div>
+        </NavPanelPortal>
+        <NavPanel />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Home sidebar')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('nav-panel')).toHaveAttribute('data-nav-key', 'home');
+  });
+
+  it('keeps the Home entry behind the collapsed panel on a full screen artboard page', async () => {
+    pathname = '/lobe-team/artboards/art-1';
 
     render(
       <>
@@ -135,7 +203,7 @@ describe('NavPanel', () => {
   });
 
   it('shapes the skeleton per nav key: discover is header-plus-nav with no body', async () => {
-    pathname = '/community';
+    pathname = '/marketplace';
 
     render(<NavPanel />);
 
@@ -195,7 +263,7 @@ describe('NavPanelShell', () => {
   });
 
   it('still yields to a dedicated route panel', async () => {
-    pathname = '/community';
+    pathname = '/marketplace';
 
     render(<NavPanelShell />);
 
@@ -203,5 +271,94 @@ describe('NavPanelShell', () => {
       expect(screen.getByTestId('nav-sidebar-skeleton')).toBeInTheDocument();
     });
     expect(screen.queryByText('Home sidebar')).not.toBeInTheDocument();
+  });
+});
+
+describe('SideBarLayout scroll restoration', () => {
+  const getViewport = (container: HTMLElement) =>
+    container.querySelector('[data-id$="-viewport"]') as HTMLDivElement;
+
+  it('restores the scroll offset for the same nav key after a remount', () => {
+    pathname = '/';
+    const first = render(<SideBarLayout body={<div>body</div>} />);
+    const viewport = getViewport(first.container);
+    viewport.scrollTop = 120;
+    fireEvent.scroll(viewport);
+    first.unmount();
+
+    const second = render(<SideBarLayout body={<div>body</div>} />);
+    expect(getViewport(second.container).scrollTop).toBe(120);
+  });
+
+  it('keeps offsets isolated per nav key', () => {
+    pathname = '/marketplace';
+    const first = render(<SideBarLayout body={<div>body</div>} />);
+    const viewport = getViewport(first.container);
+    viewport.scrollTop = 80;
+    fireEvent.scroll(viewport);
+    first.unmount();
+
+    pathname = '/memory';
+    const second = render(<SideBarLayout body={<div>body</div>} />);
+    expect(getViewport(second.container).scrollTop).toBe(0);
+  });
+});
+
+describe('NavItem extra click handling with RowStatusIcons', () => {
+  it('renders private lock and pinned indicators as passive images without buttons and lets clicks reach the row link', () => {
+    const onLinkClick = vi.fn((e: React.MouseEvent) => e.preventDefault());
+    const onRowClick = vi.fn();
+
+    const { container } = render(
+      <a href="/agent/a1" onClick={onLinkClick}>
+        <NavItem
+          extra={<RowStatusIcons isMyPinned isPrivate />}
+          title="PPT designer"
+          onClick={onRowClick}
+        />
+      </a>,
+    );
+
+    const lock = screen.getByTestId('private-lock');
+    const pin = screen.getByTestId('pinned-indicator');
+
+    expect(lock).toHaveAttribute('role', 'img');
+    expect(pin).toHaveAttribute('role', 'img');
+    expect(container.querySelectorAll('button')).toHaveLength(0);
+
+    fireEvent.click(lock);
+    fireEvent.click(pin);
+
+    expect(onRowClick).toHaveBeenCalledTimes(2);
+    expect(onLinkClick).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops propagation and prevents default when clicking an interactive control inside extra', () => {
+    const onLinkClick = vi.fn((e: React.MouseEvent) => e.preventDefault());
+    const onRowClick = vi.fn();
+    const onExtraAction = vi.fn();
+
+    render(
+      <a href="/skill/s1" onClick={onLinkClick}>
+        <NavItem
+          title="Connector"
+          extra={
+            <button type="button" onClick={onExtraAction}>
+              Connect
+            </button>
+          }
+          onClick={onRowClick}
+        />
+      </a>,
+    );
+
+    const button = screen.getByRole('button', { name: 'Connect' });
+    const clickEvent = new MouseEvent('click', { bubbles: true, cancelable: true });
+    const notPrevented = button.dispatchEvent(clickEvent);
+
+    expect(onExtraAction).toHaveBeenCalledTimes(1);
+    expect(onRowClick).not.toHaveBeenCalled();
+    expect(onLinkClick).not.toHaveBeenCalled();
+    expect(notPrevented).toBe(false);
   });
 });

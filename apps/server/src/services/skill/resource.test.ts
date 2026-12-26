@@ -1,3 +1,4 @@
+import { sha256 } from 'js-sha256';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SkillResourceService } from './resource';
@@ -8,16 +9,20 @@ const mockGetFileContentByHash = vi.fn().mockResolvedValue('file content');
 const mockGetFileByteArrayByHash = vi
   .fn()
   .mockResolvedValue(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+const mockIsContentStored = vi.fn().mockResolvedValue(false);
 const mockUploadBuffer = vi.fn().mockResolvedValue({ key: 'mock-key' });
 
 // Mock FileService only (no longer need FileModel)
 vi.mock('@/server/services/file', () => ({
-  FileService: vi.fn().mockImplementation(() => ({
-    createGlobalFile: mockCreateGlobalFile,
-    getFileByteArrayByHash: mockGetFileByteArrayByHash,
-    getFileContentByHash: mockGetFileContentByHash,
-    uploadBuffer: mockUploadBuffer,
-  })),
+  FileService: vi.fn(function () {
+    return {
+      createGlobalFile: mockCreateGlobalFile,
+      getFileByteArrayByHash: mockGetFileByteArrayByHash,
+      getFileContentByHash: mockGetFileContentByHash,
+      isContentStored: mockIsContentStored,
+      uploadBuffer: mockUploadBuffer,
+    };
+  }),
 }));
 
 describe('SkillResourceService', () => {
@@ -158,6 +163,75 @@ describe('SkillResourceService', () => {
       expect(result['README.md'].fileHash).toHaveLength(64); // sha256 hash length
       expect(result['lib/utils.ts']).toHaveProperty('fileHash');
       expect(result['lib/utils.ts'].fileHash).toHaveLength(64);
+    });
+
+    it('uploads resources concurrently, with a bounded number in flight', async () => {
+      // A Market skill can carry hundreds of files; one upload at a time made a
+      // 847-file skill take ~26s to install while the @mention send waited.
+      let inFlight = 0;
+      let peak = 0;
+      mockUploadBuffer.mockImplementation(async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        return { key: 'mock-key' };
+      });
+      const service = new SkillResourceService({} as any, 'user-1');
+      const resources = new Map(
+        Array.from({ length: 40 }, (_, i) => [`file-${i}.md`, Buffer.from(`# ${i}`)] as const),
+      );
+
+      const result = await service.storeResources('zip-many', resources);
+
+      expect(Object.keys(result)).toHaveLength(40);
+      expect(result['file-39.md'].size).toBe(4);
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(16);
+      mockUploadBuffer.mockResolvedValue({ key: 'mock-key' });
+    });
+
+    it('registers each distinct content once, even when several paths share it', async () => {
+      // Concurrent workers registering one hash race on the global file insert
+      // (check-then-insert on its primary key), failing the whole install.
+      const service = new SkillResourceService({} as any, 'user-1');
+      const resources = new Map([
+        ['pkg/__init__.py', Buffer.from('')],
+        ['pkg/sub/__init__.py', Buffer.from('')],
+        ['pkg/main.py', Buffer.from('print(1)')],
+      ]);
+
+      const result = await service.storeResources('zip-dup', resources);
+
+      const registered = mockCreateGlobalFile.mock.calls.map(([file]) => file.fileHash);
+      expect(registered).toHaveLength(2);
+      expect(new Set(registered).size).toBe(2);
+      expect(result['pkg/__init__.py'].fileHash).toBe(result['pkg/sub/__init__.py'].fileHash);
+      expect(result['pkg/sub/__init__.py'].size).toBe(0);
+      expect(result['pkg/main.py'].fileHash).not.toBe(result['pkg/__init__.py'].fileHash);
+    });
+
+    it('uploads only the content no version stored before', async () => {
+      const kept = Buffer.from('unchanged rules');
+      mockUploadBuffer.mockClear();
+      mockCreateGlobalFile.mockClear();
+      mockIsContentStored.mockImplementation(async (hash) => hash === sha256(kept));
+      const service = new SkillResourceService({} as any, 'user-1');
+
+      const result = await service.storeResources(
+        'zip-next',
+        new Map([
+          ['learnings/LOG.md', Buffer.from('tick 2')],
+          ['references/rules.md', kept],
+        ]),
+      );
+      mockIsContentStored.mockResolvedValue(false);
+
+      expect(mockUploadBuffer.mock.calls.map(([key]) => key)).toEqual([
+        'skills/source_files/zip-next/learnings/LOG.md',
+      ]);
+      expect(mockCreateGlobalFile).toHaveBeenCalledTimes(1);
+      expect(result['references/rules.md']).toEqual({ fileHash: sha256(kept), size: kept.length });
     });
 
     it('should pass correct metadata to createGlobalFile', async () => {

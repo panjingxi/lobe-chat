@@ -2,16 +2,21 @@
 
 import { inspectorTextStyles, shinyTextStyles } from '@lobechat/shared-tool-ui/styles';
 import type { BuiltinInspector, BuiltinInspectorProps } from '@lobechat/types';
-import { createStaticStyles, cx } from 'antd-style';
+import { cx } from '@lobehub/ui';
+import { cssVar } from '@lobehub/ui/stylex/cssVar.stylex';
+import * as stylex from '@stylexjs/stylex';
 import type { LucideIcon } from 'lucide-react';
 import {
+  AppWindow,
   Camera,
   Globe,
   Keyboard,
+  Monitor,
   MousePointerClick,
   MoveVertical,
   ScanText,
   TextCursorInput,
+  X,
 } from 'lucide-react';
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -25,59 +30,61 @@ import {
   parseBrowserMcpApi,
 } from './browserMcpLabels';
 
-const styles = createStaticStyles(({ css, cssVar }) => ({
-  chip: css`
-    overflow: hidden;
-    display: inline-flex;
-    flex-shrink: 1;
-    gap: 6px;
-    align-items: center;
-
-    min-width: 0;
-    margin-inline-start: 6px;
-    padding-block: 2px;
-    padding-inline: 10px;
-    border-radius: 999px;
-
-    background: ${cssVar.colorFillTertiary};
-  `,
-  icon: css`
-    flex-shrink: 0;
-    color: ${cssVar.colorTextDescription};
-  `,
-  value: css`
-    overflow: hidden;
-
-    min-width: 0;
-
-    font-family: ${cssVar.fontFamilyCode};
-    font-size: 12px;
-    color: ${cssVar.colorText};
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  `,
-}));
+const styles = stylex.create({
+  chip: {
+    overflow: 'hidden',
+    display: 'inline-flex',
+    flexShrink: 1,
+    gap: '6px',
+    alignItems: 'center',
+    minWidth: '0',
+    marginInlineStart: '6px',
+    paddingBlock: '2px',
+    paddingInline: '10px',
+    borderRadius: '999px',
+    fontSize: '12px',
+    backgroundColor: cssVar.colorFillTertiary,
+    backgroundImage: 'none',
+  },
+  icon: { flexShrink: 0, color: cssVar.colorTextDescription },
+  value: {
+    overflow: 'hidden',
+    minWidth: '0',
+    fontFamily: cssVar.fontFamilyCode,
+    fontSize: '12px',
+    color: cssVar.colorText,
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+});
 
 interface BrowserMcpArgs {
   dx?: number;
   dy?: number;
+  height?: number;
   key?: string;
   ref?: string;
+  tabId?: string;
   text?: string;
   url?: string;
+  width?: number;
   x?: number;
   y?: number;
 }
 
 const API_ICONS: Record<BrowserMcpApi, LucideIcon> = {
   click: MousePointerClick,
+  closeTab: X,
   fill: TextCursorInput,
+  listTabs: AppWindow,
   navigate: Globe,
   press: Keyboard,
   readPage: ScanText,
   screenshot: Camera,
   scroll: MoveVertical,
+  setViewport: Monitor,
   snapshot: ScanText,
+  switchTab: AppWindow,
 };
 
 /** Lead with the host — `https://` is noise and eats the chip's width. */
@@ -115,6 +122,14 @@ const getChipValue = (api: BrowserMcpApi, args: BrowserMcpArgs): string => {
     case 'scroll': {
       return formatScroll(args);
     }
+    case 'switchTab':
+    case 'closeTab': {
+      return args.tabId || '';
+    }
+    case 'setViewport': {
+      const { height, width } = args;
+      return typeof width === 'number' && typeof height === 'number' ? `${width}×${height}` : '';
+    }
     default: {
       return '';
     }
@@ -132,23 +147,22 @@ const BrowserMcpInspector = memo<BuiltinInspectorProps<BrowserMcpArgs>>(
     const api = parseBrowserMcpApi(apiName);
     if (!api) return null;
 
-    const label = t(browserMcpLabelKey(api) as any, {
-      defaultValue: browserMcpLabelFallback(api),
+    const isRunning = isArgumentsStreaming || isLoading;
+    const label = t(browserMcpLabelKey(api, isRunning) as any, {
+      defaultValue: browserMcpLabelFallback(api, isRunning),
     });
     const value = getChipValue(api, args || partialArgs || {});
     const Icon = API_ICONS[api];
 
-    const isShiny = isArgumentsStreaming || isLoading;
-
     return (
       <div className={inspectorTextStyles.root}>
-        <span className={cx(isShiny && shinyTextStyles.shinyText)}>
+        <span className={cx(isRunning && shinyTextStyles.shinyText)}>
           {value ? `${label}:` : label}
         </span>
         {value && (
-          <span className={styles.chip}>
-            <Icon className={styles.icon} size={14} />
-            <span className={styles.value}>{value}</span>
+          <span {...stylex.props(styles.chip)}>
+            <Icon className={stylex.props(styles.icon).className} size="1em" />
+            <span {...stylex.props(styles.value)}>{value}</span>
           </span>
         )}
       </div>

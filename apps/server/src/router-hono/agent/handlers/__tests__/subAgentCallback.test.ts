@@ -1,27 +1,37 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { SubAgentBridgeUndeliverableError } from '@/server/services/agentRuntime/AgentRuntimeService/subAgentBridgeError';
+
 import { subAgentCallback } from '../subAgentCallback';
 
 const mockCompleteSubAgentBridge = vi.fn();
 const mockGetOperationMetadata = vi.fn();
 const mockAiAgentService = vi.fn();
+const mockOperationRows = vi.hoisted(() => ({ rows: [] as any[] }));
+const mockServerDB = vi.hoisted(() => ({
+  select: () => ({
+    from: () => ({ where: () => ({ limit: async () => mockOperationRows.rows }) }),
+  }),
+}));
 
 vi.mock('@/server/services/aiAgent', () => ({
-  AiAgentService: vi.fn().mockImplementation((...args: any[]) => {
+  AiAgentService: vi.fn().mockImplementation(function (...args: any[]) {
     mockAiAgentService(...args);
     return { completeSubAgentBridge: mockCompleteSubAgentBridge };
   }),
 }));
 
 vi.mock('@/server/modules/AgentRuntime', () => ({
-  AgentRuntimeCoordinator: vi.fn().mockImplementation(() => ({
-    getOperationMetadata: mockGetOperationMetadata,
-  })),
+  AgentRuntimeCoordinator: vi.fn().mockImplementation(function () {
+    return {
+      getOperationMetadata: mockGetOperationMetadata,
+    };
+  }),
 }));
 
 vi.mock('@/database/core/db-adaptor', () => ({
-  getServerDB: vi.fn().mockResolvedValue({} as any),
+  getServerDB: vi.fn().mockResolvedValue(mockServerDB),
 }));
 
 function buildContext(opts: { body?: unknown; jsonThrows?: boolean }) {
@@ -56,6 +66,7 @@ describe('subAgentCallback handler', () => {
     mockGetOperationMetadata.mockReset();
     mockAiAgentService.mockReset();
     mockGetOperationMetadata.mockResolvedValue({ userId: 'user-1', workspaceId: 'ws-1' });
+    mockOperationRows.rows = [];
   });
 
   afterEach(() => {
@@ -79,6 +90,25 @@ describe('subAgentCallback handler', () => {
     expect(res.status).toBe(400);
     expect(getCaptures()[0].body.error).toMatch(/Missing required fields/);
     expect(mockCompleteSubAgentBridge).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the durable operation row when the child metadata is gone', async () => {
+    // Regression: runStep's orphan recovery resumes the parent
+    // precisely because the child's coordinator metadata expired, so a
+    // metadata-only lookup 401'd every redelivery and stranded the parent.
+    mockGetOperationMetadata.mockResolvedValue(null);
+    mockOperationRows.rows = [{ userId: 'user-row', workspaceId: 'ws-row' }];
+    mockCompleteSubAgentBridge.mockResolvedValue(true);
+    const { ctx } = buildContext({ body: { ...validBody, streamOwnerUserId: 'visitor-1' } });
+
+    const res = await subAgentCallback(ctx);
+
+    expect(res.status).toBe(200);
+    expect(mockAiAgentService).toHaveBeenCalledWith(mockServerDB, 'user-row', {
+      includeShareVisitor: true,
+      workspaceId: 'ws-row',
+    });
+    expect(mockCompleteSubAgentBridge).toHaveBeenCalledTimes(1);
   });
 
   it('returns 401 when the child operation has no userId', async () => {
@@ -120,6 +150,26 @@ describe('subAgentCallback handler', () => {
     );
   });
 
+  it('forwards the abandon reason so the parent sees why the sub-agent failed', async () => {
+    mockCompleteSubAgentBridge.mockResolvedValue(true);
+    const { ctx } = buildContext({
+      body: {
+        ...validBody,
+        errorMessage: 'Operation abandoned: inactivity_watchdog',
+        reason: 'error',
+      },
+    });
+
+    await subAgentCallback(ctx);
+
+    expect(mockCompleteSubAgentBridge).toHaveBeenCalledWith(
+      expect.objectContaining({
+        errorMessage: 'Operation abandoned: inactivity_watchdog',
+        reason: 'error',
+      }),
+    );
+  });
+
   it('defaults reason to done and threadId to empty string when absent', async () => {
     mockCompleteSubAgentBridge.mockResolvedValue(false);
     const { ctx } = buildContext({
@@ -143,4 +193,29 @@ describe('subAgentCallback handler', () => {
     expect(res.status).toBe(500);
     expect(getCaptures()[0].body).toEqual({ error: 'redis down' });
   });
+
+  it.each(['placeholder_gone', 'parent_ended'] as const)(
+    'answers a permanent 4xx QStash will not redeliver when the result is undeliverable (%s)',
+    async (reason) => {
+      mockCompleteSubAgentBridge.mockRejectedValue(
+        new SubAgentBridgeUndeliverableError(reason, {
+          parentOperationId: 'op-parent-1',
+          toolMessageId: 'msg-tool-1',
+        }),
+      );
+      const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+      const { ctx } = buildContext({ body: validBody });
+
+      const res = await subAgentCallback(ctx);
+
+      // 489 + this header is the one non-2xx QStash does not retry.
+      expect(res.status).toBe(489);
+      expect(res.headers.get('Upstash-NonRetryable-Error')).toBe('true');
+      expect(await res.json()).toMatchObject({ reason, retryable: false });
+      expect(info).toHaveBeenCalledWith(
+        `[agent/subagent-callback] not delivered (status=489, operationId=op-child-1, parentOperationId=op-parent-1, toolMessageId=msg-tool-1, reason=${reason})`,
+      );
+      info.mockRestore();
+    },
+  );
 });

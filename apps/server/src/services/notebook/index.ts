@@ -4,6 +4,10 @@ import type { AgentDocumentSourceType } from '@/database/models/agentDocuments/t
 import { DocumentModel } from '@/database/models/document';
 import { TopicDocumentModel } from '@/database/models/topicDocument';
 import { DocumentService } from '@/server/services/document';
+import {
+  assertDocumentCreateWithinCountLimit,
+  assertDocumentWriteWithinLimit,
+} from '@/server/services/document/writeLimit';
 
 interface DocumentServiceResult {
   content: string | null;
@@ -19,6 +23,8 @@ interface DocumentServiceResult {
 }
 
 export interface NotebookRuntimeServiceOptions {
+  /** The agent running the tool; recorded as the creator of what it writes. */
+  agentId?: string;
   /**
    * Visibility of the agent that triggered this notebook side-effect. When
    * set, newly-created documents inherit it so private-agent output lands in
@@ -55,12 +61,18 @@ const toServiceResult = (doc: {
 });
 
 export class NotebookRuntimeService {
+  private agentId?: string;
   private documentService: DocumentService;
   private documentModel: DocumentModel;
   private topicDocumentModel: TopicDocumentModel;
   private callerAgentVisibility?: 'private' | 'public' | null;
+  private userId: string;
+  private workspaceId?: string;
 
   constructor(options: NotebookRuntimeServiceOptions) {
+    this.agentId = options.agentId;
+    this.userId = options.userId;
+    this.workspaceId = options.workspaceId;
     this.callerAgentVisibility = options.callerAgentVisibility;
     this.documentService = new DocumentService(
       options.serverDB,
@@ -94,8 +106,26 @@ export class NotebookRuntimeService {
     totalCharCount: number;
     totalLineCount: number;
   }): Promise<DocumentServiceResult> => {
+    await assertDocumentCreateWithinCountLimit({
+      fileType: params.fileType,
+      getCurrentCount: () => this.documentModel.countPersonalAuthoredDocuments(),
+      source: 'agent',
+      sourceType: params.sourceType,
+      userId: this.userId,
+      workspaceId: this.workspaceId,
+    });
+    await assertDocumentWriteWithinLimit({
+      charCount: params.content.length,
+      source: 'agent',
+      userId: this.userId,
+      workspaceId: this.workspaceId,
+    });
+
     const doc = await this.documentModel.create({
       ...params,
+      createdByAgentId: this.agentId,
+      // Characters, not words: callers have passed a word count here.
+      totalCharCount: params.content.length,
       ...(this.callerAgentVisibility === 'private' || this.callerAgentVisibility === 'public'
         ? { visibility: this.callerAgentVisibility }
         : {}),
@@ -126,6 +156,17 @@ export class NotebookRuntimeService {
     id: string,
     params: { content?: string; title?: string },
   ): Promise<DocumentServiceResult> => {
+    if (params.content !== undefined) {
+      const existing = await this.documentModel.findById(id);
+      await assertDocumentWriteWithinLimit({
+        charCount: params.content.length,
+        previousCharCount: existing?.content?.length ?? 0,
+        source: 'agent',
+        userId: this.userId,
+        workspaceId: this.workspaceId,
+      });
+    }
+
     await this.documentModel.update(id, {
       ...(params.content !== undefined && {
         content: params.content,

@@ -1,12 +1,13 @@
 'use client';
 
 import { isDesktop } from '@lobechat/const';
-import { Flexbox, FormGroup } from '@lobehub/ui';
-import { Divider } from 'antd';
+import { Divider, Flexbox } from '@lobehub/ui';
+import { Form } from '@lobehub/ui/form';
 import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { SettingsProfileRowSkeleton } from '@/components/Skeleton/Settings/Profile';
+import SkeletonBar from '@/components/Skeleton/Bar';
+import ProfileSkeleton from '@/components/Skeleton/Settings/tabs/Profile';
 import SettingHeader from '@/features/Settings/features/SettingHeader';
 import { useServerConfigStore } from '@/store/serverConfig';
 import { serverConfigSelectors } from '@/store/serverConfig/selectors';
@@ -16,12 +17,16 @@ import { useUserStore } from '@/store/user';
 import { authSelectors, userProfileSelectors } from '@/store/user/selectors';
 
 import AvatarRow from './features/AvatarRow';
+import BioRow from './features/BioRow';
 import ComposioAuthorizationList from './features/ComposioAuthorizationList';
 import EmailRow from './features/EmailRow';
 import FullNameRow from './features/FullNameRow';
 import InterestsRow from './features/InterestsRow';
+import PasskeyRow from './features/PasskeyRow';
 import PasswordRow from './features/PasswordRow';
 import ProfileRow from './features/ProfileRow';
+import SessionList from './features/SessionList';
+import SignOutAllDevicesButton from './features/SignOutAllDevicesButton';
 import SSOProvidersList from './features/SSOProvidersList';
 import UsernameRow from './features/UsernameRow';
 
@@ -63,20 +68,21 @@ const ProfileSetting = ({ showSettingHeader = true }: ProfileSettingProps) => {
 
   const { t } = useTranslation('auth');
 
+  // Same account group the route and chunk fallbacks draw, so the tab never
+  // swaps between two differently shaped skeletons.
+  if (isLoading)
+    return (
+      <>
+        {showSettingHeader && <SettingHeader title={t('profile.title')} />}
+        <ProfileSkeleton.Body />
+      </>
+    );
+
   return (
     <>
       {showSettingHeader && <SettingHeader title={t('profile.title')} />}
-      <FormGroup collapsible={false} gap={16} title={t('profile.account')} variant={'filled'}>
-        <Flexbox style={{ display: isLoading ? 'flex' : 'none' }}>
-          <SettingsProfileRowSkeleton />
-          <Divider style={{ margin: 0 }} />
-          <SettingsProfileRowSkeleton />
-          <Divider style={{ margin: 0 }} />
-          <SettingsProfileRowSkeleton />
-          <Divider style={{ margin: 0 }} />
-          <SettingsProfileRowSkeleton />
-        </Flexbox>
-        <Flexbox style={{ display: isLoading ? 'none' : 'flex' }}>
+      <Form.Group collapsible={false} title={t('profile.account')} variant={'filled'}>
+        <Flexbox>
           <AvatarRow />
 
           <Divider style={{ margin: 0 }} />
@@ -89,12 +95,18 @@ const ProfileSetting = ({ showSettingHeader = true }: ProfileSettingProps) => {
 
           <Divider style={{ margin: 0 }} />
 
+          <BioRow />
+
+          <Divider style={{ margin: 0 }} />
+
           <InterestsRow />
 
           {!isDesktop && isLogin && !disableEmailPassword && (
             <>
               <Divider style={{ margin: 0 }} />
               <PasswordRow />
+              <Divider style={{ margin: 0 }} />
+              <PasskeyRow />
             </>
           )}
 
@@ -105,11 +117,17 @@ const ProfileSetting = ({ showSettingHeader = true }: ProfileSettingProps) => {
             </>
           )}
 
-          {isLogin && !isDesktop && isLoadedAuthProviders && (
+          {/* The row is known up front; only its provider list waits on the
+              slower auth-providers fetch, so the row does not pop in. */}
+          {isLogin && !isDesktop && (
             <>
               <Divider style={{ margin: 0 }} />
               <ProfileRow anchor={'profile-connected-accounts'} label={t('profile.sso.providers')}>
-                <SSOProvidersList />
+                {isLoadedAuthProviders ? (
+                  <SSOProvidersList />
+                ) : (
+                  <SkeletonBar height={22} width={120} />
+                )}
               </ProfileRow>
             </>
           )}
@@ -126,7 +144,17 @@ const ProfileSetting = ({ showSettingHeader = true }: ProfileSettingProps) => {
             </>
           )}
         </Flexbox>
-      </FormGroup>
+      </Form.Group>
+      {isLogin && !isDesktop && (
+        <Form.Group
+          collapsible={false}
+          extra={<SignOutAllDevicesButton />}
+          title={t('profile.sessions.title')}
+          variant={'filled'}
+        >
+          <SessionList />
+        </Form.Group>
+      )}
     </>
   );
 };

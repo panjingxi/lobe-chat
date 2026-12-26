@@ -1,18 +1,27 @@
+import { createHash } from 'node:crypto';
+
 import type { AgentSignalRuntimeService } from '@lobechat/builtin-tool-agent-signal';
 import { SpanStatusCode } from '@lobechat/observability-otel/api';
 import { tracer } from '@lobechat/observability-otel/modules/agent-signal';
 import { pickTrimmedString, toRecord } from '@lobechat/utils';
+import pMap from 'p-map';
 
+import { AgentModel } from '@/database/models/agent';
 import { AgentSignalNightlyReviewModel } from '@/database/models/agentSignal/nightlyReview';
 import { AgentSignalReviewContextModel } from '@/database/models/agentSignal/reviewContext';
 import { BriefModel } from '@/database/models/brief';
 import type { BriefItem } from '@/database/schemas';
 import type { LobeChatDatabase } from '@/database/type';
 import { AGENT_SIGNAL_DEFAULTS } from '@/server/services/agentSignal/constants';
-import { isAgentSignalEnabledForUser } from '@/server/services/agentSignal/featureGate';
+import {
+  hasUserTurnedSelfLearningOff,
+  isNightlyReviewEnabledForUser,
+} from '@/server/services/agentSignal/featureGate';
 import { runMemoryActionAgent } from '@/server/services/agentSignal/policies/analyzeIntent/actions/userMemory';
+import { listAgentSignalReceipts } from '@/server/services/agentSignal/services/receiptService';
+import { SkillCaptureService } from '@/server/services/agentSignal/services/skillCapture';
 import { redisSourceEventStore } from '@/server/services/agentSignal/store/adapters/redis/sourceEventStore';
-import { SkillManagementDocumentService } from '@/server/services/skillManagement';
+import { SkillManagementService } from '@/server/services/skillManagement';
 
 import { projectRun } from '../projection';
 import type { CreateServerSelfIterationPolicyOptions } from '../server';
@@ -20,18 +29,15 @@ import { listServerSelfReviewProposalActivity } from '../server';
 import type {
   CloseSelfReviewProposalInput,
   CreateSelfReviewProposalInput,
-  CreateSkillIfAbsentInput,
   RefreshSelfReviewProposalInput,
-  ReplaceSkillContentCASInput,
   SupersedeSelfReviewProposalInput,
   WriteMemoryInput,
 } from '../tools/shared';
 import { createMemoryService } from '../tools/shared';
 import type { EvidenceRef } from '../types';
-import { Risk, Scope } from '../types';
+import { buildNightlyReviewSourceId, Scope } from '../types';
 import type { createServerSelfReviewBriefWriter } from './brief';
 import { createBriefSelfReviewService } from './brief';
-import type { SelfReviewBriefTextTranslator } from './briefText';
 import type {
   FeedbackActivityDigest,
   NightlyReviewManagedSkillSummary,
@@ -41,15 +47,26 @@ import type {
   ToolActivityDigest,
 } from './collect';
 import { createSelfReviewContextService, mapNightlyDocumentActivityRows } from './collect';
+import { collectCorrectionIds, toFeedbackActivityDigest } from './feedbackActivity';
 import type { CreateNightlyReviewSourceHandlerDependencies } from './handler';
-import type { SelfReviewProposalAction, SelfReviewProposalMetadata } from './proposal';
+import type { SelfReviewProposalMetadata } from './proposal';
 import {
   getSelfReviewProposalFromBriefMetadata,
   refreshSelfReviewProposal,
   supersedeSelfReviewProposal,
 } from './proposal';
-import { createSelfReviewProposalPreflightService } from './proposalPreflight';
+import {
+  normalizeSelfReviewProposalInput,
+  SELF_REVIEW_PROPOSAL_ACTION_TYPES,
+} from './proposalInput';
 import { createSelfReviewProposalSnapshotService } from './proposalSnapshot';
+import {
+  groupRecurringReviewIdeas,
+  listNightlyReceiptLocalDates,
+  resolveReviewedLocalDate,
+} from './receiptActivity';
+import { requestSkillCuration } from './requestSkillCuration';
+import { claimNightlyReviewTopics } from './topicQuota';
 
 interface ProposalBriefReader {
   listUnresolvedByAgentAndTrigger: (options: {
@@ -58,53 +75,6 @@ interface ProposalBriefReader {
     trigger: string;
   }) => Promise<Awaited<ReturnType<BriefModel['listUnresolvedByAgentAndTrigger']>>>;
 }
-
-const createSkillProposalAction = (input: CreateSkillIfAbsentInput): SelfReviewProposalAction => ({
-  actionType: 'create_skill',
-  baseSnapshot: {
-    absent: true,
-    skillName: input.name,
-    targetType: 'skill',
-  },
-  evidenceRefs: [],
-  idempotencyKey: input.idempotencyKey,
-  operation: {
-    domain: 'skill',
-    input: {
-      bodyMarkdown: input.bodyMarkdown,
-      description: input.description,
-      name: input.name,
-      title: input.title,
-      userId: input.userId,
-    },
-    operation: 'create',
-  },
-  rationale: input.summary ?? `Create managed skill ${input.name}.`,
-  risk: Risk.Low,
-  target: { skillName: input.name },
-});
-
-const createRefineProposalAction = (
-  input: ReplaceSkillContentCASInput,
-): SelfReviewProposalAction => ({
-  actionType: 'refine_skill',
-  baseSnapshot: input.baseSnapshot,
-  evidenceRefs: [],
-  idempotencyKey: input.idempotencyKey,
-  operation: {
-    domain: 'skill',
-    input: {
-      bodyMarkdown: input.bodyMarkdown,
-      patch: input.summary,
-      skillDocumentId: input.skillDocumentId,
-      userId: input.userId,
-    },
-    operation: 'refine',
-  },
-  rationale: input.summary ?? `Refine managed skill ${input.skillDocumentId}.`,
-  risk: Risk.Low,
-  target: { skillDocumentId: input.skillDocumentId },
-});
 
 const toRecordOrEmpty = (value: unknown): Record<string, unknown> =>
   (toRecord(value) as Record<string, unknown> | undefined) ?? {};
@@ -170,6 +140,7 @@ const getProposalActionSnapshotInput = (action: Record<string, unknown>) => {
 
   return {
     ...operationInput,
+    agentId: pickTrimmedString(operationInput.agentId) ?? pickTrimmedString(target.agentId),
     name: pickTrimmedString(operationInput.name) ?? pickTrimmedString(target.skillName),
     skillDocumentId:
       pickTrimmedString(operationInput.skillDocumentId) ??
@@ -236,7 +207,13 @@ const withCompleteProposalSnapshots = async ({
         };
       }
 
-      if (actionType !== 'create_skill' && actionType !== 'refine_skill') return rawAction;
+      if (
+        actionType !== 'create_skill' &&
+        actionType !== 'refine_skill' &&
+        actionType !== 'refine_prompt'
+      ) {
+        return rawAction;
+      }
 
       return {
         ...action,
@@ -251,59 +228,6 @@ const withCompleteProposalSnapshots = async ({
   );
 
   return { ...input, actions };
-};
-
-const isCompleteRefineToolSnapshot = (
-  snapshot: ReplaceSkillContentCASInput['baseSnapshot'],
-): snapshot is NonNullable<ReplaceSkillContentCASInput['baseSnapshot']> & {
-  agentDocumentId: string;
-  contentHash: string;
-  documentId: string;
-} =>
-  snapshot?.targetType === 'skill' &&
-  typeof snapshot.agentDocumentId === 'string' &&
-  snapshot.agentDocumentId.trim().length > 0 &&
-  typeof snapshot.contentHash === 'string' &&
-  snapshot.contentHash.trim().length > 0 &&
-  typeof snapshot.documentId === 'string' &&
-  snapshot.documentId.trim().length > 0 &&
-  snapshot.managed === true &&
-  snapshot.writable === true;
-
-const withCompleteReplaceSkillSnapshot = async ({
-  agentId,
-  input,
-  snapshotService,
-  userId,
-}: {
-  agentId: string;
-  input: ReplaceSkillContentCASInput;
-  snapshotService: ReturnType<typeof createSelfReviewProposalSnapshotService>;
-  userId: string;
-}): Promise<ReplaceSkillContentCASInput> => {
-  if (isCompleteRefineToolSnapshot(input.baseSnapshot)) return input;
-
-  const baseSnapshot = await snapshotService.captureActionSnapshot({
-    actionType: 'refine_skill',
-    agentId,
-    input: {
-      skillDocumentId: input.skillDocumentId,
-    },
-    userId,
-  });
-
-  return {
-    ...input,
-    baseSnapshot,
-    // NOTICE:
-    // `replaceSkillContentCAS` can be called with either the managed skill bundle id or its
-    // SKILL.md index agent document id. Snapshot capture resolves both to the bundle id, and
-    // approve-time preflight compares the action target against that resolved bundle id.
-    // Without normalizing here, a valid index-targeted write is reported as target drift
-    // (`target_type_changed`) even though it points to the same managed skill.
-    // Removal condition: remove only if preflight natively accepts equivalent bundle/index ids.
-    skillDocumentId: baseSnapshot.agentDocumentId ?? input.skillDocumentId,
-  };
 };
 
 const createProposalProjectionFromToolInput = ({
@@ -403,13 +327,12 @@ const updateSelfReviewProposalBrief = async ({
 export interface ReviewRuntimePrimitiveDeps {
   agentId: string;
   briefModel: BriefModel;
-  briefTextTranslator?: SelfReviewBriefTextTranslator;
   db: LobeChatDatabase;
   localDate: string;
   proposalBriefWriter: ReturnType<typeof createServerSelfReviewBriefWriter>;
   reviewWindowEnd: string;
   reviewWindowStart: string;
-  skillDocumentService: SkillManagementDocumentService;
+  skillDocumentService: SkillManagementService;
   sourceId: string;
   userId: string;
   workspaceId?: string;
@@ -432,7 +355,6 @@ export const createReviewRuntimePrimitives = (
   const {
     agentId,
     briefModel,
-    briefTextTranslator,
     db,
     localDate,
     proposalBriefWriter,
@@ -443,7 +365,6 @@ export const createReviewRuntimePrimitives = (
     userId,
     workspaceId,
   } = deps;
-
   const isSkillNameAvailable = async ({
     agentId: targetAgentId,
     name,
@@ -457,13 +378,21 @@ export const createReviewRuntimePrimitives = (
   };
   const readSkillTargetSnapshot = (skillDocumentId: string) =>
     skillDocumentService.readSkillTargetSnapshot({ agentDocumentId: skillDocumentId, agentId });
+  const agentModel = new AgentModel(db, userId, workspaceId);
+  const readAgentPromptSnapshot = async (targetAgentId: string) => {
+    if (targetAgentId !== agentId) return;
+    const agent = await agentModel.getAgentConfigById(targetAgentId);
+    if (!agent) return;
+    return {
+      promptHash: createHash('sha256')
+        .update(agent.systemRole ?? '')
+        .digest('hex'),
+    };
+  };
 
-  const proposalPreflight = createSelfReviewProposalPreflightService({
-    isSkillNameAvailable,
-    readSkillTargetSnapshot,
-  });
   const proposalSnapshot = createSelfReviewProposalSnapshotService({
     isSkillNameAvailable,
+    readAgentPromptSnapshot,
     readSkillTargetSnapshot,
   });
 
@@ -484,7 +413,9 @@ export const createReviewRuntimePrimitives = (
       });
     },
     createSelfReviewProposal: async (rawInput) => {
-      const input = rawInput as unknown as CreateSelfReviewProposalInput;
+      const input = normalizeSelfReviewProposalInput(
+        rawInput as unknown as CreateSelfReviewProposalInput,
+      );
       const projectionInput = await withCompleteProposalSnapshots({
         agentId,
         input,
@@ -507,12 +438,15 @@ export const createReviewRuntimePrimitives = (
         result: projection.execution,
         reviewWindowEnd,
         reviewWindowStart,
-        t: briefTextTranslator,
         timezone: 'UTC',
         userId,
       });
 
-      if (!brief) throw new Error('Self-review proposal projection produced no brief');
+      if (!brief) {
+        throw new Error(
+          `Self-review proposal has no applicable action. Each action needs actionType set to one of: ${SELF_REVIEW_PROPOSAL_ACTION_TYPES.join(', ')}.`,
+        );
+      }
 
       const result = await proposalBriefWriter.writeDailyBrief(brief);
 
@@ -520,37 +454,6 @@ export const createReviewRuntimePrimitives = (
         proposalId: result?.id,
         resourceId: result?.id,
         summary: input.summary ?? 'Created self-review proposal.',
-      };
-    },
-    createSkillIfAbsent: async (rawInput) => {
-      const input = rawInput as unknown as CreateSkillIfAbsentInput;
-
-      if (!pickTrimmedString(input.name) || !pickTrimmedString(input.bodyMarkdown)) {
-        return {
-          status: 'skipped_unsupported',
-          summary: 'Skill creation requires a non-empty name and body.',
-        };
-      }
-
-      const preflight = await proposalPreflight.checkAction(createSkillProposalAction(input));
-      if (!preflight.allowed) {
-        return {
-          status: 'skipped_stale',
-          summary: `Skill creation preflight failed: ${preflight.reason}`,
-        };
-      }
-
-      const result = await skillDocumentService.createSkill({
-        agentId,
-        bodyMarkdown: input.bodyMarkdown,
-        description: input.description ?? 'Agent Signal managed skill.',
-        name: input.name,
-        title: input.title ?? input.name,
-      });
-
-      return {
-        resourceId: result.bundle.agentDocumentId,
-        summary: `Created managed skill ${result.name}.`,
       };
     },
     getManagedSkill: async (rawInput) => {
@@ -609,67 +512,11 @@ export const createReviewRuntimePrimitives = (
           }),
       });
     },
-    replaceSkillContentCAS: async (rawInput) => {
-      const input = rawInput as unknown as ReplaceSkillContentCASInput;
-      const enriched = await withCompleteReplaceSkillSnapshot({
-        agentId,
-        input,
-        snapshotService: proposalSnapshot,
-        userId,
-      });
-
-      if (!pickTrimmedString(enriched.bodyMarkdown)) {
-        return {
-          resourceId: enriched.skillDocumentId,
-          status: 'skipped_unsupported',
-          summary: 'Skill replacement requires a non-empty body.',
-        };
-      }
-
-      if (!isCompleteRefineToolSnapshot(enriched.baseSnapshot)) {
-        return {
-          resourceId: enriched.skillDocumentId,
-          status: 'skipped_unsupported',
-          summary: 'Skill replacement requires a complete base snapshot.',
-        };
-      }
-
-      const preflight = await proposalPreflight.checkAction(createRefineProposalAction(enriched));
-      if (!preflight.allowed) {
-        return {
-          resourceId: enriched.skillDocumentId,
-          status: 'skipped_stale',
-          summary: preflight.reason || input.summary,
-        };
-      }
-
-      const result = await skillDocumentService.replaceSkillIndex({
-        agentDocumentId: enriched.skillDocumentId,
-        agentId,
-        bodyMarkdown: enriched.bodyMarkdown,
-        description: enriched.description,
-      });
-
-      if (!result) throw new Error('Skill target not found');
-
-      return {
-        agentDocumentId: result.bundle.agentDocumentId,
-        documentId: result.index.documentId,
-        ...(result.expectedCurrentDocumentUpdatedAt
-          ? { expectedCurrentDocumentUpdatedAt: result.expectedCurrentDocumentUpdatedAt }
-          : {}),
-        ...(result.preMutationHistoryId ? { historyId: result.preMutationHistoryId } : {}),
-        resourceId: result.bundle.agentDocumentId,
-        summary: `Refined managed skill ${result.name}.`,
-        target: {
-          agentDocumentId: result.bundle.agentDocumentId,
-          documentId: result.bundle.documentId,
-          id: result.bundle.agentDocumentId,
-          title: result.title,
-          type: 'skill' as const,
-        },
-      };
-    },
+    requestSkillCuration: (rawInput) =>
+      requestSkillCuration(
+        { agentId, db, sourceId, userId, workspaceId },
+        rawInput as unknown as Record<string, unknown>,
+      ),
     supersedeSelfReviewProposal: async (rawInput) => {
       const input = rawInput as unknown as SupersedeSelfReviewProposalInput;
 
@@ -759,8 +606,21 @@ export const createServerSelfReviewPolicyOptions = ({
   const nightlyReviewModel = new AgentSignalNightlyReviewModel(db);
   const reviewContextModel = new AgentSignalReviewContextModel(db, userId, workspaceId);
   const briefModel = new BriefModel(db, userId, workspaceId);
-  const skillDocumentService = new SkillManagementDocumentService(db, userId, workspaceId);
+  const skillDocumentService = new SkillManagementService(db, userId, workspaceId);
+  const listFeedbackRows = (input: {
+    agentId: string;
+    reviewWindowEnd: string;
+    reviewWindowStart: string;
+  }) =>
+    reviewContextModel.listFeedbackActivity({
+      agentId: input.agentId,
+      windowEnd: new Date(input.reviewWindowEnd),
+      windowStart: new Date(input.reviewWindowStart),
+    });
   const collector = createSelfReviewContextService({
+    // One Redis set per user and local review date bounds the topics every agent's review
+    // (and the nightly expertise pass) may process that night.
+    claimTopics: claimNightlyReviewTopics,
     listDocumentActivity: async ({ agentId: targetAgentId, reviewWindowEnd, reviewWindowStart }) =>
       tracer.startActiveSpan(
         'agent_signal.nightly_review.collector.list_document_activity',
@@ -803,25 +663,27 @@ export const createServerSelfReviewPolicyOptions = ({
           }
         },
       ),
-    listFeedbackActivity: async ({ agentId: targetAgentId }) =>
+    listFeedbackActivity: async (input) =>
       tracer.startActiveSpan(
         'agent_signal.nightly_review.collector.list_feedback_activity',
         {
           attributes: {
-            'agent.signal.agent_id': targetAgentId,
+            'agent.signal.agent_id': input.agentId,
             'agent.signal.user_id': userId,
           },
         },
         async (span): Promise<FeedbackActivityDigest> => {
           try {
-            const digest: FeedbackActivityDigest = {
-              neutralCount: 0,
-              notSatisfied: [],
-              satisfied: [],
-            };
+            const digest = toFeedbackActivityDigest(await listFeedbackRows(input));
 
-            span.setAttribute('agent.signal.nightly.feedback_satisfied_count', 0);
-            span.setAttribute('agent.signal.nightly.feedback_not_satisfied_count', 0);
+            span.setAttribute(
+              'agent.signal.nightly.feedback_satisfied_count',
+              digest.satisfied.length,
+            );
+            span.setAttribute(
+              'agent.signal.nightly.feedback_not_satisfied_count',
+              digest.notSatisfied.length,
+            );
             span.setStatus({ code: SpanStatusCode.OK });
 
             return digest;
@@ -855,7 +717,11 @@ export const createServerSelfReviewPolicyOptions = ({
         updatedAt: row.updatedAt.toISOString(),
       }));
     },
-    listReceiptActivity: async ({ agentId: targetAgentId }) =>
+    listReceiptActivity: async ({
+      agentId: targetAgentId,
+      localDate: reviewedLocalDate,
+      reviewWindowEnd,
+    }) =>
       tracer.startActiveSpan(
         'agent_signal.nightly_review.collector.list_receipt_activity',
         {
@@ -866,17 +732,55 @@ export const createServerSelfReviewPolicyOptions = ({
         },
         async (span): Promise<ReceiptActivityDigest> => {
           try {
+            const localDates = listNightlyReceiptLocalDates({
+              localDate: resolveReviewedLocalDate({
+                localDate: reviewedLocalDate,
+                reviewWindowEnd,
+              }),
+            });
+            const pages = await pMap(
+              localDates,
+              async (localDate) => ({
+                localDate,
+                receipts: (
+                  await listAgentSignalReceipts({
+                    agentId: targetAgentId,
+                    limit: 50,
+                    topicId: buildNightlyReviewSourceId({
+                      agentId: targetAgentId,
+                      localDate,
+                      userId,
+                    }),
+                    userId,
+                  })
+                ).receipts,
+              }),
+              { concurrency: 4 },
+            );
+            const receipts = pages.flatMap((page) => page.receipts);
             const digest: ReceiptActivityDigest = {
-              appliedCount: 0,
-              duplicateGroups: [],
-              failedCount: 0,
-              pendingProposalCount: 0,
-              recentReceipts: [],
-              reviewCount: 0,
+              appliedCount: receipts.filter(
+                (item) => item.status === 'applied' || item.status === 'updated',
+              ).length,
+              duplicateGroups: groupRecurringReviewIdeas(pages),
+              failedCount: receipts.filter((item) => item.status === 'failed').length,
+              pendingProposalCount: receipts.filter((item) => item.status === 'proposed').length,
+              recentReceipts: receipts.slice(0, 50).map((item) => ({
+                id: item.id,
+                kind: item.kind,
+                metadata: item.metadata as Record<string, unknown> | undefined,
+                status: item.status,
+                summary: item.detail,
+                targetId: item.target?.id,
+              })),
+              reviewCount: receipts.filter((item) => item.kind === 'review').length,
             };
 
-            span.setAttribute('agent.signal.nightly.receipt_pending_proposal_count', 0);
-            span.setAttribute('agent.signal.nightly.receipt_recent_count', 0);
+            span.setAttribute(
+              'agent.signal.nightly.receipt_pending_proposal_count',
+              digest.pendingProposalCount,
+            );
+            span.setAttribute('agent.signal.nightly.receipt_recent_count', receipts.length);
             span.setStatus({ code: SpanStatusCode.OK });
 
             return digest;
@@ -940,17 +844,26 @@ export const createServerSelfReviewPolicyOptions = ({
       reviewWindowEnd,
       reviewWindowStart,
     }) => {
-      const rows = await reviewContextModel.listTopicActivity({
-        agentId: targetAgentId,
-        limit,
-        windowEnd: new Date(reviewWindowEnd),
-        windowStart: new Date(reviewWindowStart),
-      });
+      const [rows, feedbackRows] = await Promise.all([
+        reviewContextModel.listTopicActivity({
+          agentId: targetAgentId,
+          limit,
+          windowEnd: new Date(reviewWindowEnd),
+          windowStart: new Date(reviewWindowStart),
+        }),
+        listFeedbackRows({ agentId: targetAgentId, reviewWindowEnd, reviewWindowStart }),
+      ]);
+      const corrections = collectCorrectionIds(feedbackRows);
 
       return rows.map<NightlyReviewTopicActivityRow>((row) => ({
-        correctionCount: row.correctionCount,
-        correctionIds: row.correctionIds,
-        evidenceRefs: row.topicId ? [{ id: row.topicId, type: 'topic' }] : [],
+        correctionCount: corrections.get(row.topicId ?? '')?.length ?? 0,
+        correctionIds: corrections.get(row.topicId ?? '') ?? [],
+        evidenceRefs: [
+          ...(row.topicId ? [{ id: row.topicId, type: 'topic' as const }] : []),
+          ...(corrections.get(row.topicId ?? '') ?? [])
+            .slice(0, 3)
+            .map((id) => ({ id, type: 'message' as const })),
+        ],
         failedMessages: row.failedMessages,
         failedToolCount: row.failedToolCount,
         failedToolCalls: row.failedToolCalls,
@@ -974,7 +887,7 @@ export const createServerSelfReviewPolicyOptions = ({
       if (!selfIterationEnabled) return false;
       if (input.userId !== userId) return false;
       if (agentId && input.agentId !== agentId) return false;
-      if (!(await isAgentSignalEnabledForUser(db, userId))) return false;
+      if (!(await isNightlyReviewEnabledForUser(db, userId))) return false;
       if (!(await reviewContextModel.canAgentRunSelfIteration(input.agentId))) return false;
 
       const targets = await nightlyReviewModel.listActiveAgentTargets(userId, {
@@ -987,7 +900,12 @@ export const createServerSelfReviewPolicyOptions = ({
       return targets.length > 0;
     },
     collectContext: (input) => collector.collect(input),
+    curateRepeatedJob: (input) =>
+      new SkillCaptureService(db, userId, workspaceId).captureNightly(input.agentId, {
+        since: new Date(input.reviewWindowStart),
+      }),
     db,
+    hasTurnedSelfLearningOff: (targetUserId) => hasUserTurnedSelfLearningOff(db, targetUserId),
     workspaceId,
   };
 };

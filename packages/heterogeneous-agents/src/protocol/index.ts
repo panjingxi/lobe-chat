@@ -1,3 +1,10 @@
+export { buildClaudeCodeEntrypointEnv } from '../adapters/claudeCode/entrypoint';
+export {
+  DEVICE_AGENT_ENV_INTERNAL_KEYS,
+  isBlockedDeviceAgentEnvKey,
+  isSecretEnvKey,
+  sanitizeDeviceAgentEnv,
+} from '../deviceAgentEnv';
 /**
  * Wire contract between hetero dispatch sites and the executing
  * `lh hetero exec` CLI. Pure and isomorphic — no fs, no process, no node-only
@@ -7,7 +14,20 @@
  * Executor-side helpers that materialize this contract (`normalizeImage`,
  * `buildAgentInput`, `spawnAgent`, …) live under `./spawn` instead.
  */
+export type {
+  HeterogeneousAgentCancellationResult,
+  HeterogeneousAgentCancellationSignal,
+} from './cancellation';
 export { buildHeteroExecStdinPayload, type HeteroExecImageRef } from './execStdinPayload';
+export {
+  LOBEHUB_CLI_GUIDE_CONTEXT,
+  lobeHubCliGuide,
+  lobeHubCliGuideBlock,
+  lobeHubCliSkillBody,
+  lobeHubCliSkillDescription,
+} from './lobeHubCliGuide';
+export { INHERITED_RUN_IDENTITY_ENV_KEYS, stripInheritedRunIdentity } from './runIdentityEnv';
+export const HETERO_EXEC_INHERIT_PROCESS_GROUP_ENV = 'LOBEHUB_HETERO_EXEC_INHERIT_PROCESS_GROUP';
 export {
   buildHeterogeneousPrompt,
   type HeterogeneousPromptContextProvider,

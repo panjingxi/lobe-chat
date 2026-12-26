@@ -1,9 +1,20 @@
 'use client';
 
-import { Flexbox, Icon, Input, TextArea } from '@lobehub/ui';
-import { ActionIcon, Button, Popover, Text, toast } from '@lobehub/ui/base-ui';
-import { Divider } from 'antd';
-import { createStaticStyles, cssVar } from 'antd-style';
+import {
+  ActionIcon,
+  Button,
+  createStaticStyles,
+  cssVar,
+  Divider,
+  Flexbox,
+  Icon,
+  Input,
+  Popover,
+  Spin,
+  Text,
+  TextArea,
+  toast,
+} from '@lobehub/ui';
 import {
   AnchorIcon,
   ArrowLeftIcon,
@@ -19,7 +30,6 @@ import { Link, useParams } from 'react-router';
 import urlJoin from 'url-join';
 
 import GeneratingBorder from '@/components/GeneratingBorder';
-import NeuralNetworkLoading from '@/components/NeuralNetworkLoading';
 import AgentBreadcrumb from '@/features/AgentBreadcrumb';
 import { useResolvedAgentRouteId } from '@/features/AgentRoute/useResolvedAgentRouteId';
 import NavHeader from '@/features/NavHeader';
@@ -28,7 +38,9 @@ import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwar
 import type { ExpertiseDomainDraft } from '@/services/expertise';
 import { expertiseService } from '@/services/expertise';
 import { useAgentStore } from '@/store/agent';
+import { expertiseActions } from '@/store/expertise';
 import { shinyTextStyles } from '@/styles';
+import { densityVars } from '@/styles/densityVars';
 
 import { type AdjustmentTarget, mergeAdjustedBlock } from './createDomainAdjustment';
 import { useCreateDomainDraft } from './useCreateDomainDraft';
@@ -51,14 +63,14 @@ const styles = createStaticStyles(({ css }) => ({
   content: css`
     width: 100%;
     max-width: 960px;
-    padding-block: 16px 96px;
+    padding-block: ${densityVars.cardPadding} 96px;
   `,
   footer: css`
     position: sticky;
     z-index: 2;
     inset-block-end: 0;
 
-    padding-block: 12px;
+    padding-block: ${densityVars.contentGap};
     border-block-start: 1px solid ${cssVar.colorBorderSecondary};
 
     background: ${cssVar.colorBgContainer};
@@ -77,7 +89,7 @@ const styles = createStaticStyles(({ css }) => ({
 
     height: 22px;
 
-    font-size: 14px;
+    font-size: ${densityVars.fontSize};
     font-weight: 500;
     line-height: 22px;
     white-space: nowrap;
@@ -143,13 +155,13 @@ const styles = createStaticStyles(({ css }) => ({
     margin: 0;
     padding-inline: 0;
 
-    font-size: 16px;
+    font-size: ${densityVars.pageTitleFontSize};
     line-height: 1.75;
     color: ${cssVar.colorText};
   `,
   seq: css`
     padding-block-start: 8px;
-    font-size: 14px;
+    font-size: ${densityVars.fontSize};
     color: ${cssVar.colorTextTertiary};
   `,
   title: css`
@@ -285,6 +297,8 @@ const CreateDomainPage = memo(() => {
         title: draft.title.trim(),
       });
       if (storageKey) localStorage.removeItem(storageKey);
+      // The portrait the page opens on may be a local copy from before this direction existed.
+      void expertiseActions.refreshOverview(agentId);
       navigate(urlJoin('/agent', agentId, 'self-evolving', id));
     } catch {
       toast.error(t('create.failed'));
@@ -368,7 +382,7 @@ const CreateDomainPage = memo(() => {
           disabled={!!refiningTarget && !isRefining}
           icon={SparklesIcon}
           size={'small'}
-          type={'text'}
+          variant={'ghost'}
         >
           {t('create.adjust.blockAction')}
         </Button>
@@ -417,7 +431,7 @@ const CreateDomainPage = memo(() => {
                     <Button
                       icon={ArrowLeftIcon}
                       size={'small'}
-                      type={'text'}
+                      variant={'ghost'}
                       onClick={returnToOverview}
                     >
                       {t('create.back')}
@@ -460,7 +474,7 @@ const CreateDomainPage = memo(() => {
                         justify={'space-between'}
                       >
                         <Flexbox horizontal align={'center'} gap={8}>
-                          <NeuralNetworkLoading size={18} />
+                          <Spin size="small" variant="network" />
                           <div
                             aria-label={t('create.generating')}
                             className={styles.generatingTextViewport}
@@ -491,7 +505,7 @@ const CreateDomainPage = memo(() => {
                         <Button
                           disabled={!brief.trim()}
                           icon={SparklesIcon}
-                          type={'primary'}
+                          variant={'primary'}
                           onClick={() => void generate()}
                         >
                           {t('create.generate')}
@@ -526,7 +540,7 @@ const CreateDomainPage = memo(() => {
                     </Button>
                   </Flexbox>
                 </Flexbox>
-                <Divider style={{ margin: 0 }} />
+                <Divider />
                 <Flexbox className={styles.reviewSection} gap={12}>
                   <Flexbox horizontal align={'flex-start'} gap={8} justify={'space-between'}>
                     <Text fontSize={14} type={'secondary'}>
@@ -580,8 +594,8 @@ const CreateDomainPage = memo(() => {
 
                 <Flexbox className={styles.reviewSection} gap={10}>
                   <Flexbox horizontal align={'center'} gap={8} justify={'space-between'}>
-                    <Flexbox horizontal align={'center'} gap={8}>
-                      <Icon color={cssVar.colorTextTertiary} icon={AnchorIcon} size={16} />
+                    <Flexbox horizontal align={'center'} gap={8} style={{ fontSize: 13 }}>
+                      <Icon color={cssVar.colorTextTertiary} icon={AnchorIcon} />
                       <Text fontSize={13} weight={600}>
                         {t('create.anchor.canon')}
                       </Text>
@@ -594,7 +608,7 @@ const CreateDomainPage = memo(() => {
                       <Button
                         icon={PlusIcon}
                         size={'small'}
-                        type={'text'}
+                        variant={'ghost'}
                         onClick={() =>
                           patch({
                             canonEntries: [
@@ -682,8 +696,8 @@ const CreateDomainPage = memo(() => {
                 </Flexbox>
                 <Flexbox className={styles.reviewSection} gap={10}>
                   <Flexbox horizontal align={'center'} gap={8} justify={'space-between'}>
-                    <Flexbox horizontal align={'center'} gap={8}>
-                      <Icon color={cssVar.colorTextTertiary} icon={LayersIcon} size={16} />
+                    <Flexbox horizontal align={'center'} gap={8} style={{ fontSize: 13 }}>
+                      <Icon color={cssVar.colorTextTertiary} icon={LayersIcon} />
                       <Text fontSize={13} weight={600}>
                         {t('create.anchor.layers')}
                       </Text>
@@ -698,7 +712,7 @@ const CreateDomainPage = memo(() => {
                       <Button
                         icon={PlusIcon}
                         size={'small'}
-                        type={'text'}
+                        variant={'ghost'}
                         onClick={() =>
                           patch({
                             layers: [
@@ -773,7 +787,7 @@ const CreateDomainPage = memo(() => {
                   <Button
                     disabled={!!refiningTarget || !canCreate}
                     loading={creating}
-                    type={'primary'}
+                    variant={'primary'}
                     onClick={() => void primaryRef.current?.()}
                   >
                     {t('create.confirm')}

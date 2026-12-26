@@ -11,7 +11,9 @@ export type FtsSearchResultType =
   | 'mcp'
   | 'plugin'
   | 'communityAgent'
-  | 'knowledgeBase';
+  | 'knowledgeBase'
+  | 'task'
+  | 'goal';
 
 export interface FtsSearchBaseResult {
   createdAt: Date;
@@ -76,6 +78,8 @@ export interface FtsSearchFolderResult extends FtsSearchBaseResult {
   type: 'folder';
 }
 
+export type FtsSearchSort = 'recent' | 'relevance';
+
 export interface FtsSearchMessageResult extends FtsSearchBaseResult {
   agentId: string | null;
   content: string;
@@ -83,6 +87,7 @@ export interface FtsSearchMessageResult extends FtsSearchBaseResult {
   model: string | null;
   role: string;
   topicId: string | null;
+  topicTitle?: string | null;
   type: 'message';
 }
 
@@ -116,6 +121,27 @@ export interface FtsSearchPluginResult extends FtsSearchBaseResult {
 export interface FtsSearchKnowledgeBaseResult extends FtsSearchBaseResult {
   avatar: string | null;
   type: 'knowledgeBase';
+}
+
+/** Task lookup result. Tasks are not indexed; `TaskSearchRepo` queries them directly. */
+export interface FtsSearchTaskResult extends FtsSearchBaseResult {
+  /** Assignee agent, when the task is agent-assigned. */
+  agentId: string | null;
+  /** Set when the task runs on a schedule or heartbeat. */
+  automationMode: string | null;
+  identifier: string;
+  status: string;
+  type: 'task';
+}
+
+/** Goal lookup result. Goals are not indexed; `GoalSearchRepo` queries them directly. */
+export interface FtsSearchGoalResult extends FtsSearchBaseResult {
+  /** Supervising agent, when one is assigned. */
+  agentId: string | null;
+  completedAt: Date | null;
+  projectId: string | null;
+  status: string;
+  type: 'goal';
 }
 
 /**
@@ -154,7 +180,12 @@ export type FtsSearchDatabaseResult =
   | FtsSearchKnowledgeBaseResult;
 
 export type FtsSearchResult =
-  FtsSearchDatabaseResult | FtsSearchMCPResult | FtsSearchPluginResult | FtsSearchAssistantResult;
+  | FtsSearchDatabaseResult
+  | FtsSearchMCPResult
+  | FtsSearchPluginResult
+  | FtsSearchAssistantResult
+  | FtsSearchTaskResult
+  | FtsSearchGoalResult;
 
 export interface FtsSearchOptions {
   agentId?: string;
@@ -164,6 +195,10 @@ export interface FtsSearchOptions {
   limitPerType?: number;
   offset?: number;
   query: string;
+  /** Display order for topics and messages (`recent` by default). */
+  sort?: FtsSearchSort;
+  /** Narrows topic, message and page results; other types ignore it. */
+  timeRange?: FtsSearchTimeRange;
   type?: FtsSearchResultType;
 }
 
@@ -194,9 +229,17 @@ export interface FtsSearchBackendScope {
   workspaceId?: string;
 }
 
+/** Time window on a row's creation or last update. */
+export interface FtsSearchTimeRange {
+  end?: Date;
+  field: 'createdAt' | 'updatedAt';
+  start?: Date;
+}
+
 export interface FtsSearchBackendFilters {
   agentId?: string;
-  documentKind?: 'folder' | 'knowledgeBaseDocument' | 'page';
+  documentKind?: 'fileContent' | 'folder' | 'knowledgeBaseDocument' | 'page';
+  excludeFileDerived?: boolean;
   excludeKnowledgeBaseIds?: string[];
   excludeVirtual?: boolean;
   knowledgeBaseIds?: string[];
@@ -212,6 +255,22 @@ export interface FtsSearchBackendFilters {
     start?: Date;
   };
   memoryTypes?: string[];
+  /**
+   * Message-only candidate narrowing (roles, parent topic). Bounded pools are
+   * cut by score, so filters a caller re-applies after hydration must also
+   * narrow retrieval or stronger out-of-scope rows exhaust the pool.
+   */
+  messageScope?: {
+    roles?: string[];
+    topicId?: string;
+  };
+  /** Display order for topics and messages (`recent` by default). */
+  sort?: FtsSearchSort;
+  /**
+   * Window for topics, messages and documents; other entities ignore it. Every
+   * provider applies it during retrieval so bounded pools stay in the window.
+   */
+  timeRange?: FtsSearchTimeRange;
   topicScope?: {
     agentId?: string | null;
     containerId?: string | null;
@@ -306,6 +365,10 @@ export type FtsSearchCandidateRequest = Omit<FtsSearchBackendRequest, 'mode' | '
 
 export interface FtsSearchCandidateResult {
   candidates: FtsSearchBackendCandidate[];
+  /**
+   * Provider match count. It may be a lower bound once a bounded pool hits its
+   * cutoff, but `total > candidates.length` always means matches were dropped.
+   */
   total: number;
 }
 

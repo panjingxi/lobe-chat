@@ -10,9 +10,11 @@ const wrapper: React.JSXElementConstructor<{ children: React.ReactNode }> = ({ c
   <ServerConfigStoreProvider>{children}</ServerConfigStoreProvider>
 );
 
+const { mockNavigate } = vi.hoisted(() => ({ mockNavigate: vi.fn() }));
+
 // Mock dependencies
-vi.mock('next/link', () => ({
-  default: vi.fn(({ children }) => <div>{children}</div>),
+vi.mock('react-router', () => ({
+  useNavigate: () => mockNavigate,
 }));
 
 vi.mock('@/hooks/useQueryRoute', () => ({
@@ -31,18 +33,12 @@ vi.mock('react-i18next', () => ({
   })),
 }));
 
-vi.mock('@/services/config', () => ({
-  configService: {
-    exportAgents: vi.fn(),
-    exportAll: vi.fn(),
-    exportSessions: vi.fn(),
-    exportSettings: vi.fn(),
-  },
-}));
-
 vi.mock('./useNewVersion', () => ({
   useNewVersion: vi.fn(() => false),
 }));
+
+const hasKey = (item: unknown, key: string) =>
+  typeof item === 'object' && item !== null && 'key' in item && item.key === key;
 
 describe('useMenu', () => {
   it('should provide correct menu items when user is logged in with auth', () => {
@@ -55,11 +51,12 @@ describe('useMenu', () => {
     act(() => {
       const { mainItems, logoutItems } = result.current;
       // 'setting' is shown when logged in
-      expect(mainItems?.some((item) => item?.key === 'setting')).toBe(true);
+      expect(mainItems?.some((item) => hasKey(item, 'setting'))).toBe(true);
       // 'memory' is gated behind the showMemory nav-layout flag (defaults off)
-      expect(mainItems?.some((item) => item?.key === 'memory')).toBe(false);
+      expect(mainItems?.some((item) => hasKey(item, 'memory'))).toBe(false);
       // 'logout' is shown when isLoginWithAuth is true
-      expect(logoutItems.some((item) => item?.key === 'logout')).toBe(true);
+      expect(logoutItems.some((item) => hasKey(item, 'logout'))).toBe(true);
+      expect(logoutItems.at(-1)).not.toMatchObject({ type: 'divider' });
     });
   });
 
@@ -73,9 +70,9 @@ describe('useMenu', () => {
     act(() => {
       const { mainItems, logoutItems } = result.current;
       // When not logged in, setting and memory should not be shown
-      expect(mainItems?.some((item) => item?.key === 'setting')).toBe(false);
-      expect(mainItems?.some((item) => item?.key === 'memory')).toBe(false);
-      expect(logoutItems.some((item) => item?.key === 'logout')).toBe(false);
+      expect(mainItems?.some((item) => hasKey(item, 'setting'))).toBe(false);
+      expect(mainItems?.some((item) => hasKey(item, 'memory'))).toBe(false);
+      expect(logoutItems.some((item) => hasKey(item, 'logout'))).toBe(false);
     });
   });
 
@@ -98,5 +95,23 @@ describe('useMenu', () => {
         expect(isDivider(prev) && isDivider(curr)).toBe(false);
       }
     });
+  });
+
+  it('navigates from the whole row so clicks outside the label text still work', () => {
+    act(() => {
+      useUserStore.setState({ isSignedIn: true });
+    });
+    mockNavigate.mockClear();
+
+    const { result } = renderHook(() => useMenu(), { wrapper });
+    const findItem = (key: string) =>
+      result.current.mainItems?.find((item: any) => item?.key === key) as any;
+
+    // Settings opens the active space's own settings, not account settings.
+    findItem('setting').onClick();
+    expect(mockNavigate).toHaveBeenLastCalledWith('/settings');
+
+    findItem('get-app').onClick();
+    expect(mockNavigate).toHaveBeenLastCalledWith('/apps');
   });
 });

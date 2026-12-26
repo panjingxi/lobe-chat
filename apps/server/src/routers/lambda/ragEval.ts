@@ -27,8 +27,16 @@ import {
 } from '@/database/models/ragEval';
 import { router } from '@/libs/trpc/lambda';
 import { serverDatabase } from '@/libs/trpc/lambda/middleware';
+import { FileTooLargeError } from '@/server/modules/S3';
 import { createAsyncCaller } from '@/server/routers/async';
 import { FileService } from '@/server/services/file';
+import { FileUploadService } from '@/server/services/fileUpload';
+
+/**
+ * The JSONL file is read whole into the web process, then parsed into objects
+ * several times its size, so refuse larger files before reading them.
+ */
+export const MAX_DATASET_IMPORT_BYTES = 50 * 1024 * 1024;
 
 const ragEvalProcedure = wsCompatProcedure.use(serverDatabase).use(async (opts) => {
   const { ctx } = opts;
@@ -38,6 +46,7 @@ const ragEvalProcedure = wsCompatProcedure.use(serverDatabase).use(async (opts) 
     ctx: {
       datasetModel: new EvalDatasetModel(ctx.serverDB, ctx.userId, wsId),
       fileModel: new FileModel(ctx.serverDB, ctx.userId, wsId),
+      fileUploadService: new FileUploadService(ctx.serverDB, ctx.userId, wsId),
       datasetRecordModel: new EvalDatasetRecordModel(ctx.serverDB, ctx.userId, wsId),
       evaluationModel: new EvalEvaluationModel(ctx.serverDB, ctx.userId, wsId),
       evaluationRecordModel: new EvaluationRecordModel(ctx.serverDB, ctx.userId, wsId),
@@ -144,33 +153,52 @@ export const ragEvalRouter = router({
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      const dataStr = await ctx.fileService.getFileContent(input.pathname);
-      const items = JSONL.parse<InsertEvalDatasetRecord>(dataStr);
-
-      insertEvalDatasetRecordSchema.array().parse(items);
-
-      const data = await Promise.all(
-        items.map(async ({ referenceFiles, question, ideal }) => {
-          const files = typeof referenceFiles === 'string' ? [referenceFiles] : referenceFiles;
-
-          let fileIds: string[] | undefined = undefined;
-
-          if (files) {
-            const items = await ctx.fileModel.findByNames(files);
-
-            fileIds = items.map((item) => item.id);
+      await ctx.fileUploadService.assertActive(input.pathname);
+      try {
+        let dataStr: string;
+        try {
+          dataStr = await ctx.fileService.getFileContent(input.pathname, undefined, {
+            maxBytes: MAX_DATASET_IMPORT_BYTES,
+            op: 'ragEval.importDatasetRecords',
+          });
+        } catch (error) {
+          if (error instanceof FileTooLargeError) {
+            throw new TRPCError({
+              code: 'PAYLOAD_TOO_LARGE',
+              message: `Dataset file is ${error.bytes} bytes, more than the ${MAX_DATASET_IMPORT_BYTES} bytes limit`,
+            });
           }
+          throw error;
+        }
+        const items = JSONL.parse<InsertEvalDatasetRecord>(dataStr);
 
-          return {
-            question,
-            ideal,
-            referenceFiles: fileIds,
-            datasetId: input.datasetId,
-          };
-        }),
-      );
+        insertEvalDatasetRecordSchema.array().parse(items);
 
-      return ctx.datasetRecordModel.batchCreate(data);
+        const data = await Promise.all(
+          items.map(async ({ referenceFiles, question, ideal }) => {
+            const files = typeof referenceFiles === 'string' ? [referenceFiles] : referenceFiles;
+
+            let fileIds: string[] | undefined = undefined;
+
+            if (files) {
+              const items = await ctx.fileModel.findByNames(files);
+
+              fileIds = items.map((item) => item.id);
+            }
+
+            return {
+              question,
+              ideal,
+              referenceFiles: fileIds,
+              datasetId: input.datasetId,
+            };
+          }),
+        );
+
+        return await ctx.datasetRecordModel.batchCreate(data);
+      } finally {
+        await ctx.fileUploadService.releaseBestEffort(input.pathname);
+      }
     }),
 
   // Evaluation operations
@@ -219,7 +247,7 @@ export const ragEvalRouter = router({
                 await ctx.evaluationModel.update(input.id, { status: EvalEvaluationStatus.Error });
 
                 throw new TRPCError({
-                  code: 'BAD_GATEWAY',
+                  code: 'INTERNAL_SERVER_ERROR',
                   message: `[ASYNC_TASK] Failed to start evaluation task: ${e.message}`,
                 });
               });

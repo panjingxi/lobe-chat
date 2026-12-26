@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { MarketAPIError } from '@lobehub/market-sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { agentRouter } from './agent';
@@ -21,37 +22,45 @@ const { mockMarketSDK, mockCreateAgentVersionHeader } = vi.hoisted(() => {
 });
 
 vi.mock('@/business/server/trpc-middlewares/rbacPermission', () => ({
-  withScopedPermission: vi.fn(() => (opts: any) => opts.next({ ctx: opts.ctx })),
+  withScopedPermission: vi.fn(function () {
+    return (opts: any) => opts.next({ ctx: opts.ctx });
+  }),
 }));
 
 vi.mock('@/database/models/user', () => ({
-  UserModel: vi.fn(() => ({
-    getUserState: vi.fn(async () => ({ settings: {} })),
-  })),
+  UserModel: vi.fn(function () {
+    return {
+      getUserState: vi.fn(async () => ({ settings: {} })),
+    };
+  }),
 }));
 
 vi.mock('@/libs/trpc/lambda/middleware', () => ({
-  marketSDK: vi.fn((opts: any) =>
-    opts.next({
+  marketSDK: vi.fn(function (opts: any) {
+    return opts.next({
       ctx: {
         ...opts.ctx,
         marketSDK: mockMarketSDK,
       },
-    }),
-  ),
-  marketUserInfo: vi.fn((opts: any) =>
-    opts.next({
+    });
+  }),
+  marketUserInfo: vi.fn(function (opts: any) {
+    return opts.next({
       ctx: {
         ...opts.ctx,
         marketUserInfo: { email: 'actor@example.com', name: 'Actor', userId: 'user-1' },
       },
-    }),
-  ),
-  serverDatabase: vi.fn((opts: any) => opts.next({ ctx: opts.ctx })),
+    });
+  }),
+  serverDatabase: vi.fn(function (opts: any) {
+    return opts.next({ ctx: opts.ctx });
+  }),
 }));
 
 vi.mock('@/libs/trusted-client', () => ({
-  generateTrustedClientToken: vi.fn(() => 'trust-token'),
+  generateTrustedClientToken: vi.fn(function () {
+    return 'trust-token';
+  }),
 }));
 
 describe('agentRouter.publishOrCreate', () => {
@@ -94,5 +103,22 @@ describe('agentRouter.publishOrCreate', () => {
     });
     expect(mockCreateAgentVersionHeader).toHaveBeenCalledWith('123');
     expect(mockMarketSDK.headers['x-lobe-owner-account-id']).toBeUndefined();
+  });
+});
+
+describe('agentRouter.getAgentDetail', () => {
+  const caller = agentRouter.createCaller({ serverDB: {}, userId: 'user-1' } as any);
+
+  it.each([
+    [404, 'NOT_FOUND'],
+    [403, 'FORBIDDEN'],
+    [429, 'TOO_MANY_REQUESTS'],
+    [500, 'INTERNAL_SERVER_ERROR'],
+  ])('answers a Market %s with %s', async (status, code) => {
+    mockMarketSDK.agents.getAgentDetail.mockRejectedValue(
+      new MarketAPIError(status, `Market ${status}`),
+    );
+
+    await expect(caller.getAgentDetail({ identifier: 'my-agent' })).rejects.toMatchObject({ code });
   });
 });

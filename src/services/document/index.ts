@@ -1,4 +1,4 @@
-import { CUSTOM_DOCUMENT_FILE_TYPE } from '@lobechat/const';
+import { isCountedAuthoredDocumentFileType } from '@lobechat/const';
 import { type DocumentItem } from '@lobechat/database/schemas';
 
 import { lambdaClient } from '@/libs/trpc/client';
@@ -14,8 +14,10 @@ import type {
   UpdateDocumentInput,
   UpdateDocumentOutput,
 } from '@/server/routers/lambda/_schema/documentHistory';
+import { workService } from '@/services/work';
 
 import { abortableRequest } from '../utils/abortableRequest';
+import { handleDocumentCountLimitError, revalidateAuthoredDocumentCount } from './countLimit';
 
 const serializeSavedAt = (savedAt: Date | string) =>
   savedAt instanceof Date ? savedAt.toISOString() : savedAt;
@@ -131,20 +133,73 @@ export interface DocumentHistoryClientSurface {
 
 const autosavedOnceIds = new Set<string>();
 
+/**
+ * A deleted document leaves its Work history intact but changes every card
+ * that points at it into an orphan. Revalidate both ordinary Work caches and
+ * the mounted SWR Infinite galleries before the delete interaction settles.
+ */
+const refreshWorksAfterDocumentDelete = async () => {
+  const results = await Promise.allSettled([
+    workService.refreshAllConversations(),
+    workService.refreshWorkspaceLists(),
+  ]);
+
+  // The document is already deleted at this point. Cache refresh failures must
+  // not make callers roll the optimistic document state back to a row that no
+  // longer exists on the server, but every refresh still needs time to settle.
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      console.error(
+        '[DocumentService] Failed to refresh Works after document deletion:',
+        result.reason,
+      );
+    }
+  }
+};
+
 export class DocumentService {
+  async countAuthoredDocuments(): Promise<number> {
+    return lambdaClient.document.countAuthoredDocuments.query();
+  }
+
   async createDocument(params: CreateDocumentParams): Promise<DocumentItem> {
-    return lambdaClient.document.createDocument.mutate(params);
+    try {
+      const created = await lambdaClient.document.createDocument.mutate(params);
+      if (isCountedAuthoredDocumentFileType(params.fileType)) {
+        void Promise.resolve(revalidateAuthoredDocumentCount()).catch((error) => {
+          console.error('[DocumentService] Failed to revalidate authored document count:', error);
+        });
+      }
+      return created;
+    } catch (error) {
+      handleDocumentCountLimitError(error);
+      throw error;
+    }
   }
 
   async createDocuments(documents: CreateDocumentParams[]): Promise<DocumentItem[]> {
-    return lambdaClient.document.createDocuments.mutate({ documents });
+    try {
+      const created = await lambdaClient.document.createDocuments.mutate({ documents });
+      if (documents.some((doc) => isCountedAuthoredDocumentFileType(doc.fileType))) {
+        void Promise.resolve(revalidateAuthoredDocumentCount()).catch((error) => {
+          console.error('[DocumentService] Failed to revalidate authored document count:', error);
+        });
+      }
+      return created;
+    } catch (error) {
+      handleDocumentCountLimitError(error);
+      throw error;
+    }
   }
 
   async queryDocuments(params?: {
+    creator?: 'others' | 'self';
     current?: number;
     fileTypes?: string[];
     pageSize?: number;
+    sortBy?: 'createdAt' | 'title' | 'updatedAt';
     sourceTypes?: string[];
+    standaloneOnly?: boolean;
   }): Promise<{ items: DocumentItem[]; total: number }> {
     return lambdaClient.document.queryDocuments.query(params);
   }
@@ -182,23 +237,6 @@ export class DocumentService {
     return serializeHistoryComparison(result);
   }
 
-  async getPageDocuments(pageSize: number = 20): Promise<DocumentItem[]> {
-    const result = await this.queryDocuments({
-      current: 0,
-      fileTypes: [CUSTOM_DOCUMENT_FILE_TYPE, 'application/pdf'],
-      pageSize,
-      sourceTypes: ['editor', 'file', 'api'],
-    });
-
-    return result.items
-      .filter(
-        (doc) =>
-          ['editor', 'file', 'api'].includes(doc.sourceType) &&
-          [CUSTOM_DOCUMENT_FILE_TYPE, 'application/pdf'].includes(doc.fileType),
-      )
-      .map((doc) => ({ ...doc, filename: doc.filename ?? doc.title ?? 'Untitled' }));
-  }
-
   async getDocumentById(id: string, uniqueKey?: string): Promise<DocumentItem | undefined> {
     if (uniqueKey) {
       // Use fixed key so switching documents cancels the previous request
@@ -213,10 +251,18 @@ export class DocumentService {
 
   async deleteDocument(id: string): Promise<void> {
     await lambdaClient.document.deleteDocument.mutate({ id });
+    void Promise.resolve(revalidateAuthoredDocumentCount()).catch((error) => {
+      console.error('[DocumentService] Failed to revalidate authored document count:', error);
+    });
+    await refreshWorksAfterDocumentDelete();
   }
 
   async deleteDocuments(ids: string[]): Promise<void> {
     await lambdaClient.document.deleteDocuments.mutate({ ids });
+    void Promise.resolve(revalidateAuthoredDocumentCount()).catch((error) => {
+      console.error('[DocumentService] Failed to revalidate authored document count:', error);
+    });
+    await refreshWorksAfterDocumentDelete();
   }
 
   async updateDocument(params: UpdateDocumentParams): Promise<UpdateDocumentOutput> {
@@ -232,6 +278,8 @@ export class DocumentService {
           ? result.savedAt.toISOString()
           : result.savedAt
         : undefined,
+      updatedAt:
+        result.updatedAt instanceof Date ? result.updatedAt.toISOString() : result.updatedAt,
     };
   }
 
@@ -260,16 +308,33 @@ export class DocumentService {
     };
   }
 
+  /** Store a page's live collaboration room as a version; false when it has no live room. */
+  async snapshotPageVersion(documentId: string, saveSource: 'manual'): Promise<boolean> {
+    const { recorded } = await lambdaClient.document.snapshotPageVersion.mutate({
+      documentId,
+      saveSource,
+    });
+    return recorded;
+  }
+
   async transferDocument(
     documentId: string,
     targetWorkspaceId: string | null,
     targetVisibility?: 'private' | 'public',
   ): Promise<void> {
-    await lambdaClient.document.transferDocument.mutate({
-      documentId,
-      targetVisibility,
-      targetWorkspaceId,
-    });
+    try {
+      await lambdaClient.document.transferDocument.mutate({
+        documentId,
+        targetVisibility,
+        targetWorkspaceId,
+      });
+      void Promise.resolve(revalidateAuthoredDocumentCount()).catch((error) => {
+        console.error('[DocumentService] Failed to revalidate authored document count:', error);
+      });
+    } catch (error) {
+      handleDocumentCountLimitError(error);
+      throw error;
+    }
   }
 
   async copyDocumentToWorkspace(
@@ -277,11 +342,22 @@ export class DocumentService {
     targetWorkspaceId: string | null,
     targetVisibility?: 'private' | 'public',
   ): Promise<{ rootId: string }> {
-    return lambdaClient.document.copyDocumentToWorkspace.mutate({
-      documentId,
-      targetVisibility,
-      targetWorkspaceId,
-    });
+    try {
+      const copied = await lambdaClient.document.copyDocumentToWorkspace.mutate({
+        documentId,
+        targetVisibility,
+        targetWorkspaceId,
+      });
+      if (targetWorkspaceId === null) {
+        void Promise.resolve(revalidateAuthoredDocumentCount()).catch((error) => {
+          console.error('[DocumentService] Failed to revalidate authored document count:', error);
+        });
+      }
+      return copied;
+    } catch (error) {
+      handleDocumentCountLimitError(error);
+      throw error;
+    }
   }
 
   /**

@@ -5,6 +5,7 @@ import { getTrpcClient } from '../api/client';
 import { confirm, outputJson, printTable, timeAgo, truncate } from '../utils/format';
 import { log } from '../utils/logger';
 import { uploadLocalFile } from '../utils/uploadLocalFile';
+import { resolveUrlBuilder, resourcePath, withUrl, withUrls } from './resourceUrl';
 
 export function registerFileCommand(program: Command) {
   const file = program.command('file').description('Manage files');
@@ -28,7 +29,12 @@ export function registerFileCommand(program: Command) {
 
       if (options.json !== undefined) {
         const fields = typeof options.json === 'string' ? options.json : undefined;
-        outputJson(items, fields);
+        outputJson(
+          withUrls(items, await resolveUrlBuilder(client), (item: any) =>
+            resourcePath.file({ ...item, knowledgeBaseId: item.knowledgeBaseId ?? options.kbId }),
+          ),
+          fields,
+        );
         return;
       }
 
@@ -66,7 +72,10 @@ export function registerFileCommand(program: Command) {
 
       if (options.json !== undefined) {
         const fields = typeof options.json === 'string' ? options.json : undefined;
-        outputJson(result, fields);
+        outputJson(
+          withUrl(result, await resolveUrlBuilder(client), resourcePath.file(result as any)),
+          fields,
+        );
         return;
       }
 
@@ -144,12 +153,17 @@ export function registerFileCommand(program: Command) {
         const localPath = options.file ?? (source && !isUrl(source) ? source : undefined);
 
         const client = await getTrpcClient();
+        // Lets the server share a public agent's upload: that agent cannot read a private file.
+        const conversationAgentId = process.env.LOBEHUB_AGENT_ID?.trim() || undefined;
 
         // ── Local file upload ──
         if (localPath) {
           let result;
           try {
-            result = await uploadLocalFile(client, localPath, { parentId: options.parentId });
+            result = await uploadLocalFile(client, localPath, {
+              conversationAgentId,
+              parentId: options.parentId,
+            });
           } catch (error) {
             log.error(error instanceof Error ? error.message : String(error));
             process.exit(1);
@@ -158,7 +172,10 @@ export function registerFileCommand(program: Command) {
 
           if (options.json !== undefined) {
             const fields = typeof options.json === 'string' ? options.json : undefined;
-            outputJson(result, fields);
+            outputJson(
+              withUrl(result, await resolveUrlBuilder(client), resourcePath.file(result as any)),
+              fields,
+            );
             return;
           }
 
@@ -195,12 +212,16 @@ export function registerFileCommand(program: Command) {
         if (options.size) input.size = Number.parseInt(options.size, 10);
         if (options.hash) input.hash = options.hash;
         if (options.parentId) input.parentId = options.parentId;
+        if (conversationAgentId) input.conversationAgentId = conversationAgentId;
 
         const result = await client.file.createFile.mutate(input as any);
 
         if (options.json !== undefined) {
           const fields = typeof options.json === 'string' ? options.json : undefined;
-          outputJson(result, fields);
+          outputJson(
+            withUrl(result, await resolveUrlBuilder(client), resourcePath.file(result as any)),
+            fields,
+          );
           return;
         }
 
@@ -245,7 +266,7 @@ export function registerFileCommand(program: Command) {
 
       if (options.json !== undefined) {
         const fields = typeof options.json === 'string' ? options.json : undefined;
-        outputJson(items, fields);
+        outputJson(withUrls(items, await resolveUrlBuilder(client), resourcePath.file), fields);
         return;
       }
 
@@ -279,7 +300,7 @@ export function registerFileCommand(program: Command) {
 
       if (options.json !== undefined) {
         const fields = typeof options.json === 'string' ? options.json : undefined;
-        outputJson(items, fields);
+        outputJson(withUrls(items, await resolveUrlBuilder(client), resourcePath.file), fields);
         return;
       }
 

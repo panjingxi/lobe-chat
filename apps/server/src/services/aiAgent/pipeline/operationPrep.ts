@@ -1,43 +1,74 @@
 import type { AgentRuntimeContext } from '@lobechat/agent-runtime';
 import { extractActivatedToolIdsFromMessages } from '@lobechat/agent-runtime';
-import { builtinSkills } from '@lobechat/builtin-skills';
+import { ArtboardIdentifier } from '@lobechat/builtin-tool-artboard';
+import { CloudSandboxIdentifier } from '@lobechat/builtin-tool-cloud-sandbox';
+import { isGoalPrompt } from '@lobechat/builtin-tool-goal';
 import { getShellSyntaxGuidance } from '@lobechat/builtin-tool-local-system';
-import { builtinTools } from '@lobechat/builtin-tools';
-import type { AgentManagementContext } from '@lobechat/context-engine';
-import { buildExpertiseContextSnapshot, SkillEngine } from '@lobechat/context-engine';
+import { TaskIdentifier } from '@lobechat/builtin-tool-task';
+import { ChannelApiName, ChannelIdentifier } from '@lobechat/const';
+import type {
+  LobeToolManifest,
+  OperationSkillSet,
+  ProjectInstructionFile,
+} from '@lobechat/context-engine';
+import { buildExpertiseContextSnapshot } from '@lobechat/context-engine';
 import type { LobeChatDatabase } from '@lobechat/database';
-import { buildTaskManagerDefaultsPrompt, resourcesTreePrompt } from '@lobechat/prompts';
-import type { LobeAgentAgencyConfig, WorkingDirConfig, WorkspaceInitResult } from '@lobechat/types';
+import type {
+  EvalMemoryReference,
+  LobeAgentAgencyConfig,
+  UIChatMessage,
+  WorkspaceInitResult,
+} from '@lobechat/types';
 import {
-  buildGoalOverviewContext,
-  getActivePluginIds,
   getWorkingDirEffectivePath,
+  isWorkingDirectorySelectionFixed,
+  RequestTrigger,
 } from '@lobechat/types';
 import debug from 'debug';
 
+import { applyShareGateToToolSet } from '@/business/server/agent-share/gate';
 import type { AgentModel } from '@/database/models/agent';
-import { AgentSkillModel } from '@/database/models/agentSkill';
-import { AiModelModel } from '@/database/models/aiModel';
 import { DeviceModel } from '@/database/models/device';
 import { ExpertiseModel } from '@/database/models/expertise';
-import { GoalGraphModel } from '@/database/models/goalGraph';
 import type { MessageModel } from '@/database/models/message';
 import type { TopicModel } from '@/database/models/topic';
 import { UserPersonaModel } from '@/database/models/userMemory/persona';
-import { isDeviceCapablePlan } from '@/helpers/executionTarget';
-import { shouldEnableBuiltinSkill } from '@/helpers/skillFilters';
+import { visitorFileOwner } from '@/database/utils/visitorFile';
+import { projectIsolatedVisitorMessages } from '@/server/modules/AgentRuntime/isolatedVisitorMessages';
 import type { ServerUserMemoryConfig } from '@/server/modules/Mecha/ContextEngineering/types';
 import type { AgentDocumentsService } from '@/server/services/agentDocuments';
+import { AgentEvalMemoryService } from '@/server/services/agentEvalMemory';
 import { deviceGateway } from '@/server/services/deviceGateway';
+import { isDesktopChannel } from '@/server/services/deviceGateway/deviceChannels';
 import { FileService } from '@/server/services/file';
+import { resolveMessageFileUrls } from '@/server/services/message/resolveMessageFileUrls';
+import { redisService } from '@/server/services/redis';
+import { afterUnscoped } from '@/server/utils/scheduleAfterResponse';
 
+import { applyEvalGateToToolSet } from '../evalGate';
 import { pruneRegeneratedBranch } from '../pruneRegeneratedBranch';
 import { resolveDeviceWorkingDirectoryConfig } from '../resolveDeviceWorkingDirectory';
-import { applyShareGateToToolSet, filterPluginsByShareGate } from '../shareGate';
-import type { ExecRunContext, InternalExecAgentParams, ResolvedWorkspaceInit } from '../types';
-import { isWorkspaceCacheFresh, upsertWorkspaceScan } from '../workspaceInitCache';
+import { stripApisFromTool } from '../shareGate/toolSetMutation';
+import type {
+  BindTopicWorkingDirectoryParams,
+  ExecRunContext,
+  InternalExecAgentParams,
+  ResolvedWorkspaceInit,
+} from '../types';
+import {
+  isSelectedSkillMissing,
+  isWorkspaceCacheFresh,
+  upsertWorkspaceScan,
+} from '../workspaceInitCache';
+import { buildArtboardCommentsPrompt } from './artboardContext';
+import { deferUnusedSkillsTool, type DeferUnusedSkillsToolParams } from './deferUnusedSkillsTool';
+import { buildOperationSkillSet, collectSelectedSkillIds } from './operationSkillSet';
+import { persistSelectedContext } from './persistSelectedContext';
+import { buildCoordinatorHandoffContext, buildRunProjectContextPrompt } from './projectContext';
+import type { RunAttachments } from './runAttachments';
 import type { ToolDiscoveryResult } from './toolDiscovery';
-import type { RunAttachments } from './turnSetup';
+import { buildViewedGoalOverview } from './viewedGoalContext';
+import { buildViewedTaskContextPrompt } from './viewedTaskContext';
 
 const log = debug('lobe-server:ai-agent-service');
 
@@ -46,6 +77,8 @@ export interface HistoryLoaderInput {
   effectiveResume: boolean;
   existingMessageIds: string[];
   parentMessageId?: string;
+  /** The topic as this send already read it, file URLs unresolved; read here when absent. */
+  priorMessages?: UIChatMessage[];
   resumeParentMessage: Awaited<ReturnType<MessageModel['findById']>>;
   selfMessageIds: Set<string>;
 }
@@ -58,8 +91,10 @@ export interface HistoryLoaderInput {
 export const createHistoryMessagesLoader = (
   deps: {
     db: LobeChatDatabase;
+    isolatedVisitorUserId?: string;
     isShareVisitorRun: boolean;
     messageModel: MessageModel;
+    shareGate?: InternalExecAgentParams['shareGate'];
     userId: string;
     workspaceId?: string;
   },
@@ -70,14 +105,11 @@ export const createHistoryMessagesLoader = (
     effectiveResume,
     existingMessageIds,
     parentMessageId,
+    priorMessages,
     resumeParentMessage,
     selfMessageIds,
   } = input;
 
-  // Resolve file URLs before visual tool activation checks and context build.
-  const fileService = new FileService(deps.db, deps.userId, deps.workspaceId);
-  const postProcessUrl = (path: string | null, file: { id?: string | null }) =>
-    fileService.getFileAccessUrl({ id: file.id, url: path });
   let historyMessagesCache: any[] | undefined;
   // The run's own topic was resolved and authorized upstream (a share visitor
   // run reaches here through `findVisitorTopicOrThrow`), and it executes under
@@ -89,17 +121,48 @@ export const createHistoryMessagesLoader = (
   // case that guard is ever bypassed or a future call site skips it — without
   // it, a non-share run pointed at a leaked visitor topicId would still load
   // the visitor's transcript into the owner's model context.
-  const historyQueryOptions = { allowShareVisitor: deps.isShareVisitorRun, postProcessUrl };
+  const allowShareVisitor = deps.isShareVisitorRun;
 
   return async () => {
     if (historyMessagesCache) return historyMessagesCache;
 
+    // A visitor may continue the conversation, but not replay file URLs, tool
+    // results or rich message metadata resolved with the owner's credentials.
+    if (deps.isolatedVisitorUserId) {
+      if (!appContext?.topicId) return [];
+      const messages =
+        priorMessages ??
+        (await deps.messageModel.query(
+          { skipWorks: true, topicId: appContext.topicId },
+          { allowShareVisitor },
+        ));
+      historyMessagesCache = projectIsolatedVisitorMessages(messages).filter(
+        ({ id }) => !selfMessageIds.has(id),
+      );
+      return historyMessagesCache;
+    }
+
+    // Resolve file URLs before visual tool activation checks and context build.
+    const attachmentOwner = visitorFileOwner(deps.shareGate);
+    const owner = attachmentOwner ?? deps;
+    const fileService = new FileService(deps.db, owner.userId, owner.workspaceId);
+    const postProcessUrl = (path: string | null, file: { id?: string | null }) =>
+      attachmentOwner
+        ? fileService.createCachedPreSignedUrlForPreview(path)
+        : fileService.getFileAccessUrl({ id: file.id, url: path });
+    const historyQueryOptions = { allowShareVisitor, attachmentOwner, postProcessUrl };
+    // Group runs must scope the query by `groupId`: without it `query()` falls
+    // into its standard branch (`groupId IS NULL`) and returns none of the group
+    // conversation, so a group supervisor's run starts with no history and loses
+    // everything derived from it (e.g. cross-operation tool-activation restore).
     if (existingMessageIds.length > 0) {
       const messages = await deps.messageModel.query(
         {
+          groupId: appContext?.groupId ?? undefined,
           sessionId: appContext?.sessionId,
           threadId: appContext?.threadId,
           topicId: appContext?.topicId ?? undefined,
+          viewModelPluginState: true,
         },
         historyQueryOptions,
       );
@@ -110,14 +173,18 @@ export const createHistoryMessagesLoader = (
       // Exclude the turn we just persisted above (`selfMessageIds`) — history
       // must be the PRIOR turns only; the current prompt is appended separately
       // as the in-memory `userMessage`, so leaving it in would double-count it.
-      const messages = await deps.messageModel.query(
-        {
-          sessionId: appContext?.sessionId,
-          threadId: appContext?.threadId,
-          topicId: appContext?.topicId,
-        },
-        historyQueryOptions,
-      );
+      const messages = priorMessages
+        ? await resolveMessageFileUrls(priorMessages, (file) => postProcessUrl(file.url, file))
+        : await deps.messageModel.query(
+            {
+              groupId: appContext?.groupId ?? undefined,
+              sessionId: appContext?.sessionId,
+              threadId: appContext?.threadId,
+              topicId: appContext?.topicId,
+              viewModelPluginState: true,
+            },
+            historyQueryOptions,
+          );
       historyMessagesCache = messages.filter((msg) => !selfMessageIds.has(msg.id));
     } else {
       historyMessagesCache = [];
@@ -164,12 +231,9 @@ export const createHistoryMessagesLoader = (
 export interface OperationPrepDeps {
   agentDocumentsService: AgentDocumentsService;
   agentModel: AgentModel;
-  bindTopicWorkingDirectory: (params: {
-    config?: WorkingDirConfig;
-    currentWorkingDirectory?: string;
-    topicId: string;
-  }) => Promise<void>;
+  bindTopicWorkingDirectory: (params: BindTopicWorkingDirectoryParams) => Promise<void>;
   db: LobeChatDatabase;
+  messageModel: MessageModel;
   topicModel: TopicModel;
   userId: string;
   workspaceId?: string;
@@ -181,6 +245,12 @@ export interface OperationPrepInput {
   disabledPluginIds: string[];
   discovery: ToolDiscoveryResult;
   ephemeralUserMessage?: string;
+  /** The only tools an eval attempt may see or call (case environment + infrastructure). */
+  evalAllowedTools?: string[];
+  /** Isolated Memory scope of an eval trial; persona is read from it, never the caller. */
+  evalMemory?: EvalMemoryReference;
+  /** Exact toolset requested by the caller (e.g. verify agent, goal supervisor). */
+  exclusivePluginIds?: string[];
   globalMemoryEnabled: boolean;
   hasMentionedAgents: boolean;
   loadHistoryMessages: () => Promise<any[]>;
@@ -189,16 +259,28 @@ export interface OperationPrepInput {
   operationId: string;
   runAttachments: RunAttachments;
   runFromHistory: boolean;
+  /** Skills this turn's request selected; earlier turns' come from history. */
+  selectedSkillIds?: string[];
+  /** The Task this run executes; the skills it names are trusted for this run. */
+  taskId?: string;
   throwIfExecutionAborted: (stage: string) => Promise<void>;
 }
 
 export interface OperationPrepResult {
   activatableToolIds: string[];
   allMessages: any[];
+  /** Full manifests of tools this run starts narrowed (`OperationToolSet.deferredManifestMap`). */
+  deferredManifestMap?: Record<string, LobeToolManifest>;
   deviceSystemInfo: Record<string, string>;
   expertise?: Awaited<ReturnType<typeof buildExpertiseContextSnapshot>>;
   initialContext: AgentRuntimeContext;
-  operationSkillSet?: ReturnType<SkillEngine['generate']>;
+  operationSkillSet?: OperationSkillSet;
+  /**
+   * A project's root instruction files. Run context, not agent config — it
+   * travels on the operation like `expertise` does, and the context engine
+   * injects it.
+   */
+  projectInstructions?: ProjectInstructionFile[];
   userMemory?: ServerUserMemoryConfig;
 }
 
@@ -218,12 +300,28 @@ const resolveWorkspaceInit = async (
   params: {
     activeDeviceId: string | undefined;
     agencyConfig?: LobeAgentAgencyConfig;
+    desktopConnection?: { channel?: string; connectedAt: string };
+    /**
+     * The device is not online yet (a managed cloud device that is waking).
+     * The bound directory still resolves from the persisted rows, but the
+     * device is never scanned: only a cached scan is served.
+     */
+    deviceWaking?: boolean;
+    /** Skills this turn's request selected. */
+    selectedSkillIds?: string[];
     topicId: string;
   },
 ): Promise<ResolvedWorkspaceInit> => {
   const empty: WorkspaceInitResult = { instructions: [], skills: [] };
-  const { activeDeviceId, agencyConfig, topicId } = params;
+  const { activeDeviceId, agencyConfig, deviceWaking, topicId } = params;
   if (!activeDeviceId) return { workspace: empty };
+
+  // Set once the bound directory is known. That comes from persisted rows
+  // alone; only the scan needs the device. A scan that fails or times out must
+  // not take the directory with it, or the prompt tells the model it has no
+  // working directory and its commands start in the home folder.
+  let resolvedCwd: Omit<ResolvedWorkspaceInit, 'workspace'> | undefined;
+  let lastKnownWorkspace: WorkspaceInitResult | undefined;
 
   try {
     // The active device may be personal (userId-scoped) or workspace-owned
@@ -255,44 +353,65 @@ const resolveWorkspaceInit = async (
     const boundCwdConfig = resolveDeviceWorkingDirectoryConfig({
       deviceDefaultCwd: device.defaultCwd,
       deviceId: activeDeviceId,
+      devicePlatform: device.platform,
+      fixedToAgentDirectory: isWorkingDirectorySelectionFixed(agencyConfig),
+      // A directory that is one of the topic's repos is not a path on this
+      // machine — skip it (see the resolver) and scan what the device has.
+      repos: topic?.metadata?.repos,
+      topicDeviceId: topic?.metadata?.boundDeviceId,
       topicWorkingDirectory,
       topicWorkingDirectoryConfig: topic?.metadata?.workingDirectoryConfig,
       workingDirByDevice: agencyConfig?.workingDirByDevice,
     });
     const boundCwd = getWorkingDirEffectivePath(boundCwdConfig);
-    if (!boundCwd) return { workspace: empty };
-    const resolved = { boundCwd, boundCwdConfig, topicWorkingDirectory };
+    if (!boundCwd) {
+      // Device-level skills do not require a project. Do not substitute the
+      // device's home or daemon cwd, bind a directory, or cache this result as
+      // a workingDirs entry (those entries also authorize file-operation roots).
+      if (deviceWaking) return { workspace: empty };
+      const scanned = await deviceGateway.initWorkspace({
+        deviceId: activeDeviceId,
+        userId: deps.userId,
+        workspaceId: deviceWorkspaceId,
+      });
+      return { workspace: scanned ?? empty };
+    }
+    const resolved = {
+      boundCwd,
+      boundCwdConfig,
+      topicDeviceId: topic?.metadata?.boundDeviceId,
+      topicWorkingDirectory,
+    };
+    resolvedCwd = resolved;
 
     const workingDirs = device.workingDirs ?? [];
     const cached = workingDirs.find(
       (dir) => dir.path === boundCwd || getWorkingDirEffectivePath(dir) === boundCwd,
     );
+    lastKnownWorkspace = cached?.workspace;
 
-    if (isWorkspaceCacheFresh(cached, Date.now()) && cached?.workspace) {
+    if (deviceWaking) return { ...resolved, workspace: cached?.workspace ?? empty };
+
+    // A desktop restart clears the local roots that initWorkspace approves.
+    // A scan from before this connection can still supply instructions, but
+    // the first turn must finish a new scan before its tools can export files.
+    const needsApproval =
+      !!params.desktopConnection &&
+      (cached?.workspaceScannedAt ?? 0) < Date.parse(params.desktopConnection.connectedAt);
+    // A skill picked for this turn that the cached scan lacks was installed
+    // after it. Serving the cache would run the turn without that skill.
+    const mustScan =
+      needsApproval ||
+      (!!cached?.workspace && isSelectedSkillMissing(cached.workspace, params.selectedSkillIds));
+    if (!mustScan && isWorkspaceCacheFresh(cached, Date.now()) && cached?.workspace) {
       log('execAgent: reusing cached workspace init for %s', boundCwd);
       return { ...resolved, workspace: cached.workspace };
     }
 
-    const scanned = await deviceGateway.initWorkspace({
-      deviceId: activeDeviceId,
-      scope: boundCwd,
-      userId: deps.userId,
-      workspaceId: deviceWorkspaceId,
-    });
-    if (!scanned) {
-      // Scan failed (offline mid-run / parse error). Fall back to a stale
-      // cache rather than dropping the project's skills + instructions.
-      if (cached?.workspace) {
-        log('execAgent: workspace init scan failed, using stale cache for %s', boundCwd);
-        return { ...resolved, workspace: cached.workspace };
-      }
-      return { ...resolved, workspace: empty };
-    }
-
-    // Persist the fresh scan back onto `workingDirs` (update in place or prepend
-    // a new MRU entry), keeping the JSONB payload bounded. Workspace devices
-    // are owned by the workspace, not a userId — use the workspace-scoped
-    // update path so the writeback actually lands.
+    // Scan the directory on the device and persist the result back onto
+    // `workingDirs` (update in place or prepend a new MRU entry), keeping the
+    // JSONB payload bounded. Workspace devices are owned by the workspace, not
+    // a userId — use the workspace-scoped update path so the writeback lands.
     //
     // Update the MATCHED entry's path, not `boundCwd`: the lookup above can
     // match a source entry by its effective (worktree) path, so a selected
@@ -300,18 +419,89 @@ const resolveWorkspaceInit = async (
     // recorded entry is keyed by the source path. Upserting on `boundCwd`
     // would prepend a bare worktree recent and lose the source/worktree
     // metadata the picker relies on; upsert on the matched source path instead.
-    const updated = upsertWorkspaceScan(workingDirs, cached?.path ?? boundCwd, scanned, Date.now());
-    if (deviceWorkspaceId) {
-      await deviceModel.updateWorkspaceDevice(activeDeviceId, { workingDirs: updated });
-    } else {
-      await deviceModel.update(activeDeviceId, { workingDirs: updated });
-    }
-    log('execAgent: scanned and cached workspace init for %s', boundCwd);
+    const scanAndPersist = async (): Promise<WorkspaceInitResult | undefined> => {
+      const scannedAt = Date.now();
+      const scanned = await deviceGateway.initWorkspace({
+        // On a mixed device only Electron can restore its process-local approvals.
+        channel: params.desktopConnection?.channel,
+        deviceId: activeDeviceId,
+        scope: boundCwd,
+        userId: deps.userId,
+        workspaceId: deviceWorkspaceId,
+      });
+      if (!scanned) return undefined;
 
-    return { ...resolved, workspace: scanned };
+      // Re-read the row before writing: the scan runs for up to 30s, and the
+      // user (or another refresh) may have edited `workingDirs` in the
+      // meantime. Merging the fresh scan into the CURRENT list keeps those
+      // edits instead of overwriting them with the pre-scan snapshot.
+      const latest = deviceWorkspaceId
+        ? await deviceModel.findWorkspaceDeviceById(activeDeviceId)
+        : await deviceModel.findByDeviceId(activeDeviceId);
+      const current = latest?.workingDirs ?? workingDirs;
+
+      // The entry this scan refreshes was removed mid-scan. Writing it back
+      // would resurrect it — and `workingDirs` is the allowlist for device
+      // file-operation roots — so keep the answer for this turn only.
+      if (cached && !current.some((dir) => dir.path === cached.path)) {
+        log('execAgent: %s was removed during the scan; skip the writeback', cached.path);
+        return scanned;
+      }
+
+      const updated = upsertWorkspaceScan(current, cached?.path ?? boundCwd, scanned, scannedAt);
+      if (deviceWorkspaceId) {
+        await deviceModel.updateWorkspaceDevice(activeDeviceId, { workingDirs: updated });
+      } else {
+        await deviceModel.update(activeDeviceId, { workingDirs: updated });
+      }
+      log('execAgent: scanned and cached workspace init for %s', boundCwd);
+      return scanned;
+    };
+
+    // A stale scan still describes the project well enough for this turn:
+    // project skills and AGENTS.md change on the order of commits, not sends.
+    // Serve it now and refresh after the response, so the user does not wait
+    // on a directory walk over the device's WebSocket (up to 30s) just
+    // because an hour passed. A directory never scanned still scans inline —
+    // there is nothing to serve instead.
+    //
+    // Unscoped on purpose: a sub-agent or group-member run reaches here from
+    // inside a step's scheduled-work scope, whose step-boundary flush has a
+    // short budget — a rescan of this length would stall it. The refresh is
+    // not part of the step's settlement, so it goes straight to the host.
+    //
+    // Claimed before scanning: concurrent sends, sub-agents and group members
+    // that read the same stale entry would each schedule their own 30s walk
+    // and the same writeback. One of them wins the claim for the length of a
+    // scan; the others leave the refresh to it.
+    if (!mustScan && cached?.workspace) {
+      log('execAgent: serving stale workspace init for %s, refreshing in background', boundCwd);
+      afterUnscoped(async () => {
+        try {
+          if (
+            !(await redisService.workspaceRescan.claim({
+              userId: deps.userId,
+              workspaceId: deviceWorkspaceId,
+              deviceId: activeDeviceId,
+              cwd: boundCwd,
+            }))
+          ) {
+            log('execAgent: workspace rescan for %s already in flight, skipping', boundCwd);
+            return;
+          }
+          await scanAndPersist();
+        } catch (error) {
+          log('execAgent: background workspace rescan failed for %s: %O', boundCwd, error);
+        }
+      });
+      return { ...resolved, workspace: cached.workspace };
+    }
+
+    const scanned = await scanAndPersist();
+    return { ...resolved, workspace: scanned ?? cached?.workspace ?? empty };
   } catch (error) {
     log('execAgent: resolveWorkspaceInit failed: %O', error);
-    return { workspace: empty };
+    return { ...resolvedCwd, workspace: lastKnownWorkspace ?? empty };
   }
 };
 
@@ -324,20 +514,23 @@ const resolveWorkspaceInit = async (
  * (bound cwd + project instructions), the OperationSkillSet, and the learned
  * expertise snapshot.
  *
- * Side effects, all order-preserving with the pre-extraction code: appends
- * project instructions to `ctx.agentConfig.systemRole`, writes the bound cwd
- * onto the returned `deviceSystemInfo`, pins the topic working directory, and
- * merges attachment warnings into `botPlatformContext`.
+ * Side effects, all order-preserving with the pre-extraction code: writes the
+ * bound cwd onto the returned `deviceSystemInfo`, pins the topic working
+ * directory, and merges attachment warnings into `botPlatformContext`. The
+ * project instructions come back on the result instead.
  */
 export const prepareOperation = async (
   deps: OperationPrepDeps,
   ctx: ExecRunContext,
   input: OperationPrepInput,
 ): Promise<OperationPrepResult> => {
+  /** Filled by the workspace branch below; returned as run context. */
+  let projectInstructions: ProjectInstructionFile[] | undefined;
   const {
     agentConfig,
     appContext,
     assistantMessageId,
+    isolatedVisitorUserId,
     model,
     parentMessageId,
     prompt,
@@ -346,6 +539,7 @@ export const prepareOperation = async (
     shareGate,
     topicId,
     userMessageId,
+    userMessageMetadata,
   } = ctx;
   const {
     botPlatformContext,
@@ -365,11 +559,7 @@ export const prepareOperation = async (
     activeDeviceId,
     activeDeviceScope,
     agentPlugins,
-    builtinModels,
-    composioManifests,
-    connectorManifests,
     executionPlan,
-    lobehubSkillManifests,
     onlineDevices,
     toolsEngine,
     toolsResult,
@@ -389,14 +579,10 @@ export const prepareOperation = async (
   ): Promise<Record<string, string>> => {
     if (!deviceId) return {};
     try {
-      // Scope the gateway lookup to the principal that owns the connection:
-      // workspace devices need workspaceId; personal devices (including a
-      // workspace run routed to the caller's own machine) must not.
-      const systemInfo = await deviceGateway.queryDeviceSystemInfo(
-        deps.userId,
-        deviceId,
-        activeDeviceScope === 'workspace' ? deps.workspaceId : undefined,
-      );
+      // Tool discovery already asked this device for the same answer earlier
+      // in the send window, so the run's fact reader serves it from there
+      // (it also owns the personal / workspace scoping of the lookup).
+      const systemInfo = await ctx.runFacts.deviceSystemInfo(deviceId, activeDeviceScope);
       if (!systemInfo) return {};
       const device = onlineDevices.find((d) => d.deviceId === deviceId);
       log('execAgent: fetched device system info for %s', deviceId);
@@ -405,7 +591,9 @@ export const prepareOperation = async (
       // instead of the new PowerShell default.
       const defaultShell =
         systemInfo.defaultShell ?? (device?.platform === 'win32' ? 'cmd.exe' : '/bin/sh');
-      return {
+      // Optional folders the device could not resolve must stay absent so the
+      // template falls back to '(not reported)' instead of rendering undefined.
+      const reported = {
         arch: systemInfo.arch,
         defaultShell,
         desktopPath: systemInfo.desktopPath,
@@ -427,181 +615,170 @@ export const prepareOperation = async (
         // persisted device row in resolveWorkspaceInit and written onto
         // deviceSystemInfo.workingDirectory at the call site below.
       };
+      return Object.fromEntries(
+        Object.entries(reported).filter(([, value]) => value !== undefined),
+      ) as Record<string, string>;
     } catch (error) {
       log('execAgent: failed to fetch device system info: %O', error);
       return {};
     }
   };
 
-  const deviceSystemInfo = await fetchDeviceSystemInfoForTemplate(activeDeviceId);
+  // The independent reads below start together and are awaited where they
+  // stood, so the abort checkpoints and any failure surface in the same
+  // order. A started promise carries a no-op handler until its await, so a
+  // rejection landing while an earlier await fails is never unhandled.
+  const started = <T>(task: Promise<T>): Promise<T> => {
+    task.catch(() => undefined);
+    return task;
+  };
 
-  // 9.5. Build Agent Management context
-  // - availableAgents is injected whenever the user is in auto mode (so the supervisor
-  //   can decide to activate agent-management on its own) OR when the tool is explicitly enabled.
-  // - availableProviders / availablePlugins are only built when the tool is explicitly
-  //   enabled, since they're solely needed for createAgent / updateAgent.
-  const isAgentManagementEnabled = toolsResult.enabledToolIds?.includes('lobe-agent-management');
-  const isInAutoSkillMode = agentConfig.chatConfig?.skillActivateMode !== 'manual';
-  const shouldInjectAvailableAgents = isInAutoSkillMode || isAgentManagementEnabled;
-  let agentManagementContext: AgentManagementContext | undefined;
+  const deviceSystemInfoPromise = started(fetchDeviceSystemInfoForTemplate(activeDeviceId));
 
-  if (shouldInjectAvailableAgents) {
-    // Query user's most recently updated agents.
-    // Over-fetch by 2: +1 reserved for the current agent (filtered out below
-    // so the model has no exposure to its own id and cannot self-delegate)
-    // and +1 to detect overflow for the `hasMore` flag.
-    const AVAILABLE_AGENTS_LIMIT = 10;
-    const recentAgents = await deps.agentModel.queryAgents({
-      limit: AVAILABLE_AGENTS_LIMIT + 2,
-    });
+  // An eval attempt reads its persona from its own Memory entries (the case
+  // fixture's), never the caller's. Checking the reference sits outside the
+  // best-effort persona fetch: a foreign reference must fail the attempt.
+  const evalPersonaPromise = input.evalMemory
+    ? started(
+        new AgentEvalMemoryService(deps.db, deps.userId, deps.workspaceId).getPersonaDocument(
+          input.evalMemory,
+          { threadId: appContext?.threadId, topicId },
+        ),
+      )
+    : undefined;
 
-    // Exclude the current agent from `availableAgents` — the model is the current
-    // agent. Its persona/identity is already established by `systemRole`, so we
-    // don't re-inject it here, and removing self from the list ensures the model
-    // never sees its own id in the agent-management context (so it can't
-    // accidentally call itself via `callAgent`).
-    const otherAgents = recentAgents.filter((a) => a.id !== resolvedAgentId);
-    const hasMoreAgents = otherAgents.length > AVAILABLE_AGENTS_LIMIT;
-    const availableAgents = otherAgents.slice(0, AVAILABLE_AGENTS_LIMIT).map((a) => ({
-      description: a.description ?? undefined,
-      id: a.id,
-      title: a.title ?? 'Untitled',
-    }));
+  // The caller's own persona is independent too; its failure stays
+  // non-fatal (the await below logs and moves on, as before).
+  const userPersonaPromise =
+    globalMemoryEnabled && !input.evalMemory
+      ? started(
+          (async () => {
+            try {
+              return await new UserPersonaModel(deps.db, deps.userId).getLatestPersonaDocument();
+            } catch (error) {
+              log('execAgent: failed to fetch user persona: %O', error);
+              return undefined;
+            }
+          })(),
+        )
+      : undefined;
 
-    agentManagementContext = {
-      availableAgents,
-      availableAgentsHasMore: hasMoreAgents,
-      ...(resolvedAgentId && {
-        currentAgent: {
-          id: resolvedAgentId,
-          title: agentConfig.title ?? undefined,
-        },
-      }),
-    };
-  }
+  const historyPromise = started(loadHistoryMessages());
 
-  if (isAgentManagementEnabled) {
-    // Query user's enabled models from database
-    const aiModelModel = new AiModelModel(deps.db, deps.userId);
-    const allUserModels = await aiModelModel.getAllModels();
+  const activeDocumentId = appContext?.scope !== 'page' ? appContext?.documentId : undefined;
+  const activeDocumentRowPromise = activeDocumentId
+    ? started(
+        (async () => {
+          try {
+            return await deps.agentDocumentsService.findRowByDocumentId(
+              resolvedAgentId,
+              activeDocumentId,
+            );
+          } catch (error) {
+            log('execAgent: failed to resolve active topic document context: %O', error);
+            return undefined;
+          }
+        })(),
+      )
+    : undefined;
 
-    // Filter only enabled chat models and group by provider
-    const providerMap = new Map<
-      string,
-      {
-        id: string;
-        models: Array<{ abilities?: any; description?: string; id: string; name: string }>;
-        name: string;
-      }
-    >();
+  // Page-scoped context (the viewed task or goal) and the project the run is in.
+  // Delegation rules name the task tool, so they follow its presence in the final set.
+  const pageContextPromise = started(
+    Promise.all([
+      buildViewedTaskContextPrompt(deps, appContext, input.taskId),
+      buildViewedGoalOverview(deps, appContext),
+      appContext?.projectId
+        ? buildRunProjectContextPrompt(deps, appContext.projectId, resolvedAgentId, {
+            channelMessaging: !!toolsResult.enabledToolIds?.includes(ChannelIdentifier),
+            coordinationRules: !!toolsResult.enabledToolIds?.includes(TaskIdentifier),
+          })
+        : // A coordinator in a Channel outside its project still relays hand-offs there.
+          !isolatedVisitorUserId && toolsResult.enabledToolIds?.includes(ChannelIdentifier)
+          ? buildCoordinatorHandoffContext(deps, resolvedAgentId, shareGate)
+          : undefined,
+      toolsResult.enabledToolIds?.includes(ArtboardIdentifier)
+        ? buildArtboardCommentsPrompt(deps, topicId)
+        : undefined,
+    ]),
+  );
 
-    for (const userModel of allUserModels) {
-      // Only include enabled chat models
-      if (!userModel.enabled || userModel.type !== 'chat') continue;
+  // On device runs, workspace init discovers home-directory skills. A bound directory
+  // also contributes project skills + AGENTS.md up to the repository root;
+  // those combined scans are cached on `devices.workingDirs` within the TTL.
+  // Without a bound directory, only home skill directories are scanned.
+  // Skills surface in `<available_skills>` (metadata only — SKILL.md bodies are read lazily at
+  // activation via `local-system` readFile, which `serverRuntimes/skills.ts`
+  // re-gates on `activeDeviceId`). Only `location` (the absolute SKILL.md
+  // path) flows through; the directory tree is enumerated lazily, keeping the
+  // op-param payload small.
+  // A waking managed device is not bound yet (see `resolveDevicePlan`), but
+  // its directory is known from the persisted rows, and the run will reach it.
+  const wakingDeviceId =
+    executionPlan?.kind === 'device-wakeable' ? executionPlan.deviceId : undefined;
+  const liveDeviceForWorkspace = onlineDevices.find((d) => d.deviceId === activeDeviceId);
+  // Channels are newest-first. A legacy gateway only reports the live connection in lastSeen.
+  const desktopConnectionForWorkspace = liveDeviceForWorkspace?.channels?.length
+    ? liveDeviceForWorkspace.channels.find((c) => isDesktopChannel(c.channel))
+    : liveDeviceForWorkspace && { connectedAt: liveDeviceForWorkspace.lastSeen };
+  const workspaceInitPromise = started(
+    resolveWorkspaceInit(deps, {
+      activeDeviceId: activeDeviceId ?? wakingDeviceId,
+      agencyConfig: agentConfig.agencyConfig ?? undefined,
+      desktopConnection: desktopConnectionForWorkspace,
+      deviceWaking: !activeDeviceId && !!wakingDeviceId,
+      selectedSkillIds: input.selectedSkillIds,
+      topicId,
+    }),
+  );
 
-      // Get model info from builtin metadata for full metadata.
-      const modelInfo = builtinModels.find(
-        (m) => m.id === userModel.id && m.providerId === userModel.providerId,
-      );
+  // Resolve learned expertise once so every step in this operation uses the exact same snapshot.
+  // ContextEngine owns the Lab-controlled injection decision via enableExpertise.
+  // Learned expertise is the caller's account state. An eval attempt sees only
+  // what its case declares, so it is left out (its write side, Agent Signal,
+  // is suppressed on eval turns as well).
+  const expertiseAgentId = appContext?.agentSignal?.agentId ?? resolvedAgentId;
+  const expertisePromise =
+    !isolatedVisitorUserId && ctx.trigger !== RequestTrigger.Eval
+      ? started(
+          (async () => {
+            try {
+              const expertiseModel = new ExpertiseModel(deps.db, deps.userId, deps.workspaceId);
+              return await buildExpertiseContextSnapshot(expertiseModel, expertiseAgentId);
+            } catch (error) {
+              console.error(
+                'Failed to build expertise snapshot for agent:',
+                expertiseAgentId,
+                error,
+              );
+              return undefined;
+            }
+          })(),
+        )
+      : undefined;
 
-      if (!providerMap.has(userModel.providerId)) {
-        providerMap.set(userModel.providerId, {
-          id: userModel.providerId,
-          models: [],
-          name: userModel.providerId, // TODO: Map to friendly provider name
-        });
-      }
+  const deviceSystemInfo = await deviceSystemInfoPromise;
 
-      const modelProvider = providerMap.get(userModel.providerId)!;
-      modelProvider.models.push({
-        abilities: userModel.abilities || modelInfo?.abilities,
-        description: modelInfo?.description,
-        id: userModel.id,
-        name: userModel.displayName || modelInfo?.displayName || userModel.id,
-      });
-    }
-
-    // Build availablePlugins from all plugin sources
-    // Exclude only truly internal tools (agent-management itself, agent-builder, page-agent)
-    const INTERNAL_TOOLS = new Set([
-      'lobe-agent-management', // Don't show agent-management in its own context
-      'lobe-agent-builder', // Used for editing current agent, not for creating new agents
-      'lobe-group-agent-builder', // Used for editing current group, not for creating new agents
-      'lobe-page-agent', // Page-editor specific tool
-    ]);
-
-    const availablePlugins = [
-      // All builtin tools (including hidden ones like web-browsing, cloud-sandbox)
-      ...builtinTools
-        .filter((tool) => !INTERNAL_TOOLS.has(tool.identifier))
-        .map((tool) => ({
-          description: tool.manifest.meta?.description,
-          identifier: tool.identifier,
-          name: tool.manifest.meta?.title || tool.identifier,
-          type: 'builtin' as const,
-        })),
-      // Lobehub Skills
-      ...lobehubSkillManifests.map((manifest) => ({
-        description: manifest.meta?.description,
-        identifier: manifest.identifier,
-        name: manifest.meta?.title || manifest.identifier,
-        type: 'lobehub-skill' as const,
-      })),
-      // Composio tools
-      ...composioManifests.map((manifest) => ({
-        description: manifest.meta?.description,
-        identifier: manifest.identifier,
-        name: manifest.meta?.title || manifest.identifier,
-        type: 'composio' as const,
-      })),
-      // Custom connectors (user-added MCP servers)
-      ...connectorManifests.map((manifest) => ({
-        description: manifest.meta?.description,
-        identifier: manifest.identifier,
-        name: manifest.meta?.title || manifest.identifier,
-        type: 'custom' as const,
-      })),
-    ];
-
-    // Merge models / plugins into the (already-initialized) agentManagementContext.
-    // availableAgents was populated above by `shouldInjectAvailableAgents`, which is
-    // always true when isAgentManagementEnabled.
-    agentManagementContext = {
-      ...agentManagementContext!,
-      availablePlugins,
-      // Limit to first 5 providers to avoid context bloat
-      availableProviders: Array.from(providerMap.values()).slice(0, 5),
-    };
-
-    log(
-      'execAgent: built agentManagementContext with %d providers, %d plugins, %d agents',
-      agentManagementContext.availableProviders!.length,
-      agentManagementContext.availablePlugins!.length,
-      agentManagementContext.availableAgents?.length ?? 0,
-    );
-  } else if (agentManagementContext) {
-    log(
-      'execAgent: injected availableAgents only (auto mode, agent-management tool not enabled): %d agents',
-      agentManagementContext.availableAgents?.length ?? 0,
-    );
-  }
+  // 9.5. The agent-management context (available agents / providers / plugins)
+  // is gathered per step by the shared context rules (`@lobechat/mecha`),
+  // together with the @-mentioned agents persisted on `initialContext` below.
 
   await throwIfExecutionAborted('tool preparation');
 
   // 10. Fetch user persona for memory injection (reuses globalMemoryEnabled from step 8)
   let userMemory: ServerUserMemoryConfig | undefined;
 
+  const evalPersona = evalPersonaPromise ? await evalPersonaPromise : undefined;
+
   if (globalMemoryEnabled) {
     try {
-      const personaModel = new UserPersonaModel(deps.db, deps.userId);
-      const persona = await personaModel.getLatestPersonaDocument();
+      const persona = input.evalMemory ? evalPersona : await userPersonaPromise;
 
       if (persona?.persona) {
         userMemory = {
           fetchedAt: Date.now(),
           memories: {
             contexts: [],
-            experiences: [],
             persona: {
               narrative: persona.persona,
               tagline: persona.tagline,
@@ -617,7 +794,7 @@ export const prepareOperation = async (
   }
 
   // 11. Get existing messages if provided.
-  const historyMessages = await loadHistoryMessages();
+  const historyMessages = await historyPromise;
 
   await throwIfExecutionAborted('message history loading');
 
@@ -636,12 +813,16 @@ export const prepareOperation = async (
   // - videoList: video-capable models render these as video parts
   // - audioList: audio-capable models render these as audio parts
   // - fileList: MessageContentProcessor injects content via filesPrompts() XML
+  // - metadata: the row's persisted metadata, so injectors that read attached
+  //   content (selections, local file snapshots) see this turn as they will
+  //   see it in history
   const userMessage = {
     audioList: runAttachments.audioList,
     content: ephemeralUserMessage ?? prompt,
     fileList: runAttachments.fileList,
     id: userMessageId,
     imageList: runAttachments.imageList,
+    ...(userMessageMetadata && { metadata: userMessageMetadata }),
     role: 'user' as const,
     videoList: runAttachments.videoList,
   };
@@ -655,7 +836,9 @@ export const prepareOperation = async (
   // Re-check historical activations against this run's tool-mode and model
   // gates. manifestMap is intentionally broader for discovery and must not
   // by itself authorize a tool in chat/custom mode or without function calls.
-  const historicalActivatedToolIds = extractActivatedToolIdsFromMessages(allMessages) ?? [];
+  const historicalActivatedToolIds = isolatedVisitorUserId
+    ? []
+    : (extractActivatedToolIdsFromMessages(allMessages) ?? []);
   const activatableToolIds =
     toolsEngine && historicalActivatedToolIds.length > 0
       ? toolsEngine.generateToolsDetailed({
@@ -678,19 +861,32 @@ export const prepareOperation = async (
   // from executing, with the CREATOR's credentials) a creator-connected tool
   // that was never in `shareConfig.toolGrants`. Mutates the discovery maps
   // in place, so the `toolSet` handed to `createOperation` is the pruned one.
-  if (shareGate) {
-    applyShareGateToToolSet(
-      {
-        activatableToolIds,
-        enabledToolIds: toolsResult.enabledToolIds,
-        executorMap: discovery.toolExecutorMap,
-        manifestMap: discovery.toolManifestMap,
-        sourceMap: discovery.toolSourceMap,
-        tools,
-      },
-      shareGate,
-    );
+  const toolSet = {
+    activatableToolIds,
+    enabledToolIds: toolsResult.enabledToolIds,
+    executorMap: discovery.toolExecutorMap,
+    manifestMap: discovery.toolManifestMap,
+    sourceMap: discovery.toolSourceMap,
+    tools,
+  };
+  if (shareGate) applyShareGateToToolSet(toolSet, shareGate);
+  if (isolatedVisitorUserId) {
+    // The dispatcher selected exactly one builtin. Strip every other API,
+    // including APIs introduced after this policy was written, from both surfaces.
+    const manifest: LobeToolManifest | undefined = toolSet.manifestMap[ChannelIdentifier];
+    if (!manifest?.api.some(({ name }) => name === ChannelApiName.postMessage))
+      throw new Error('Channel post tool unavailable');
+    const blocked = manifest.api
+      .map(({ name }) => name)
+      .filter((name) => name !== ChannelApiName.postMessage);
+    stripApisFromTool(toolSet, ChannelIdentifier, new Set(blocked));
   }
+
+  // Eval attempts stay inside the case's environment the same way: whatever
+  // discovery merged in (always-on builtins, every plugin the account holds
+  // for other cases) is pruned to the attempt's allowlist here, so neither the
+  // first step nor a later `lobe-activator` call can reach past it.
+  if (input.evalAllowedTools) applyEvalGateToToolSet(toolSet, input.evalAllowedTools);
 
   log('execAgent: prepared evalContext for executor');
 
@@ -720,80 +916,46 @@ export const prepareOperation = async (
     },
   };
 
-  if (appContext?.scope !== 'page' && appContext?.documentId) {
+  if (activeDocumentRowPromise) {
     // Server is authoritative — `(agentId, documentId)` is a unique binding
     // so a single indexed lookup both validates any caller-supplied
     // `agentDocumentId` hint and resolves the row id when one was not
     // provided (covers docs opened outside the active topic, e.g. skills
     // and web docs).
-    try {
-      const row = await deps.agentDocumentsService.findRowByDocumentId(
-        resolvedAgentId,
-        appContext.documentId,
-      );
+    const row = await activeDocumentRowPromise;
 
-      initialContext = {
-        ...initialContext,
-        initialContext: {
-          activeTopicDocument: {
-            ...(row?.id ? { agentDocumentId: row.id } : {}),
-            documentId: appContext.documentId,
-            ...(row?.title ? { title: row.title } : {}),
-          },
-        },
-      };
-    } catch (error) {
-      log('execAgent: failed to resolve active topic document context: %O', error);
-      initialContext = {
-        ...initialContext,
-        initialContext: {
-          activeTopicDocument: {
-            documentId: appContext.documentId,
-          },
-        },
-      };
-    }
-  }
-
-  if (appContext?.scope === 'task' && appContext.defaultTaskAssigneeAgentId) {
     initialContext = {
       ...initialContext,
       initialContext: {
-        ...initialContext.initialContext,
-        taskManager: {
-          contextPrompt: buildTaskManagerDefaultsPrompt({
-            defaultAssigneeAgentId: appContext.defaultTaskAssigneeAgentId,
-          }),
+        activeTopicDocument: {
+          ...(row?.id ? { agentDocumentId: row.id } : {}),
+          documentId: activeDocumentId!,
+          ...(row?.title ? { title: row.title } : {}),
         },
       },
     };
   }
 
-  // Goal-page side conversation: mirror the client executor's injection so
-  // server-run agents also answer progress questions from the live graph.
-  if (appContext?.viewedGoal?.goalId) {
-    try {
-      const snapshot = await new GoalGraphModel(deps.db, deps.userId, deps.workspaceId).getGraph(
-        appContext.viewedGoal.goalId,
-      );
-      if (snapshot) {
-        initialContext = {
-          ...initialContext,
-          initialContext: {
-            ...initialContext.initialContext,
-            goalOverview: buildGoalOverviewContext(snapshot),
-          },
-        };
-      }
-    } catch (error) {
-      log('execAgent: failed to build goal overview context: %O', error);
-    }
+  const [taskManagerPrompt, goalOverview, projectOverview, artboardComments] =
+    await pageContextPromise;
+  const projectPrompt =
+    [projectOverview, artboardComments].filter(Boolean).join('\n\n') || undefined;
+  if (taskManagerPrompt || goalOverview || projectPrompt) {
+    initialContext = {
+      ...initialContext,
+      initialContext: {
+        ...initialContext.initialContext,
+        ...(goalOverview && { goalOverview }),
+        ...(projectPrompt && { projectContext: { contextPrompt: projectPrompt } }),
+        ...(taskManagerPrompt && { taskManager: { contextPrompt: taskManagerPrompt } }),
+      },
+    };
   }
 
   // Persist the @-mentioned agents into the runtime initialContext so the
   // context engine injects the delegation context on every step (survives the
-  // queue-mode dispatch). `callLlm` bridges this into `agentManagementContext`
-  // for the AgentManagementContextInjector — mirrors the client runtime.
+  // queue-mode dispatch). The shared context rules fold them into the
+  // agent-management context on every step — mirrors the client runtime.
   if (hasMentionedAgents) {
     initialContext = {
       ...initialContext,
@@ -804,25 +966,13 @@ export const prepareOperation = async (
     };
   }
 
-  // Project skills + the root AGENTS.md are discovered server-side by
-  // scanning the device's bound project directory ("workspace init"), cached
-  // on `devices.workingDirs` and reused within the TTL. Skills surface in
-  // `<available_skills>` (metadata only — SKILL.md bodies are read lazily at
-  // activation via `local-system` readFile, which `serverRuntimes/skills.ts`
-  // re-gates on `activeDeviceId`). Only `location` (the absolute SKILL.md
-  // path) flows through; the directory tree is enumerated lazily, keeping the
-  // op-param payload small.
-  const workspaceInit = await resolveWorkspaceInit(deps, {
-    activeDeviceId,
-    agencyConfig: agentConfig.agencyConfig ?? undefined,
-    topicId,
-  });
+  const workspaceInit = await workspaceInitPromise;
 
   // Feed the bound directory (resolved from the persisted device row) into
   // the local-system tool's {{workingDirectory}} placeholder — the channel
   // the model uses to know where it is and reach for absolute paths — and,
   // downstream, the runCommand cwd / search scope (RuntimeExecutors reads
-  // state.metadata.deviceSystemInfo.workingDirectory). Resume-safe via the
+  // state.binding.device.systemInfo.workingDirectory). Resume-safe via the
   // existing deviceSystemInfo plumbing (computeDeviceContext).
   if (workspaceInit.boundCwd) {
     deviceSystemInfo.workingDirectory = workspaceInit.boundCwd;
@@ -835,191 +985,86 @@ export const prepareOperation = async (
   // the tool layer reads the topic's cwd on the same run.
   await deps.bindTopicWorkingDirectory({
     config: workspaceInit.boundCwdConfig,
+    currentDeviceId: workspaceInit.topicDeviceId,
     currentWorkingDirectory: workspaceInit.topicWorkingDirectory,
+    deviceId: activeDeviceId ?? wakingDeviceId,
     topicId,
   });
 
-  // 18. Build OperationSkillSet via SkillEngine
-  // Combines builtin skills + user DB skills + agent-document skill bundles,
-  // filters by platform via enableChecker, and pairs with agent's enabled
-  // plugin IDs for downstream SkillResolver consumption.
-  let operationSkillSet;
-  try {
-    const builtinMetas = builtinSkills.map((s) => ({
-      content: s.content,
-      description: s.description,
-      identifier: s.identifier,
-      name: s.name,
+  // Collected for the context engine, which assembles the system message and
+  // injects these directly after the persona — where this code used to
+  // concatenate them. Returning them rather than stamping `agentConfig` keeps
+  // run context off the agent's configuration.
+  if (workspaceInit.workspace.instructions.length) {
+    projectInstructions = workspaceInit.workspace.instructions.map(({ content, path, source }) => ({
+      content,
+      path,
+      source,
     }));
-    const skillModel = new AgentSkillModel(deps.db, deps.userId, deps.workspaceId);
-    const { data: dbSkills } = await skillModel.findAll();
-
-    // Pinned skills need their SKILL.md body injected into context directly,
-    // not lazily via the `activateSkill` tool. Gate on the agent's genuinely
-    // pinned entries (`getActivePluginIds(agentConfig.plugins)`), NOT the
-    // fully-expanded `agentPlugins`: the latter also carries turn-scoped tool
-    // ids (mentions, selected tools, `lobe-topic-reference`, …), which would
-    // eager-activate an auto-mode skill whose identifier merely collides with
-    // one of them. `findAll` uses `skillListColumns` (no `content`), so fetch
-    // bodies only for the pinned subset to keep the op-param payload bounded.
-    // Non-pinned skills stay content-less here and remain lazily activatable.
-    // Content lives in the DB `content` column already (SKILL.md body), so no
-    // zip unpack is needed; mirror `activateSkill` by appending the resource
-    // tree so pinned ZIP/GitHub skills keep their `readReference` paths.
-    const pinnedSkillIds = new Set(getActivePluginIds(agentConfig.plugins));
-    const pinnedDbSkillIds = dbSkills
-      .filter((s) => pinnedSkillIds.has(s.identifier))
-      .map((s) => s.id);
-    const pinnedDbContent = new Map(
-      (await skillModel.findByIds(pinnedDbSkillIds)).map((s) => {
-        const hasResources = !!(s.resources && Object.keys(s.resources).length > 0);
-        const content =
-          hasResources && s.resources
-            ? `${s.content ?? ''}\n\n${resourcesTreePrompt(s.name, s.resources)}`
-            : (s.content ?? undefined);
-        return [s.identifier, content] as const;
-      }),
+    log(
+      'execAgent: injected %d project instruction file(s): %s',
+      workspaceInit.workspace.instructions.length,
+      workspaceInit.workspace.instructions.map((i) => i.source).join(', '),
     );
-    const dbMetas = dbSkills.map((s) => ({
-      content: pinnedDbContent.get(s.identifier),
-      description: s.description ?? '',
-      identifier: s.identifier,
-      name: s.name,
-    }));
-
-    // Agent-document skill bundles surfaced as runtime skills via the shared
-    // `getAgentSkills` source of truth (prefix + index-child resolution lives
-    // there; see `AgentDocumentsService.getAgentSkills`). Identifier is
-    // prefixed (`agent-skills:<filename>`) so it can't collide with builtin
-    // / DB skill names, and we re-use it as `name` so the prompt's
-    // `<skill name="...">` line and the model's `activateSkill(name)` call
-    // carry the same value.
-    const agentSkills = await deps.agentDocumentsService.getAgentSkills(resolvedAgentId);
-    const agentSkillMetas = agentSkills.map((skill) => ({
-      // `getAgentSkills` already resolves the bundle body, so pinned
-      // agent-document skills inject directly without an extra fetch; only
-      // attach it for the pinned subset to keep the payload lean.
-      content: pinnedSkillIds.has(skill.identifier) ? skill.content : undefined,
-      description: skill.description,
-      identifier: skill.identifier,
-      name: skill.name,
-    }));
-
-    const projectMetas = workspaceInit.workspace.skills.map((s) => ({
-      description: s.description ?? '',
-      identifier: `${s.scope === 'device' ? 'device' : 'project'}:${s.name}`,
-      location: s.path,
-      name: s.name,
-      source: s.scope === 'device' ? ('device' as const) : ('project' as const),
-    }));
-
-    if (projectMetas.length) {
-      log(
-        'execAgent: workspace skills merged: %d (activeDeviceId=%s)',
-        projectMetas.length,
-        activeDeviceId ?? 'none',
-      );
-    }
-
-    // Inject the project-root agent instructions (AGENTS.md / CLAUDE.md) as
-    // trailing blocks on the system role — after the agent's persona and any
-    // page/task/additional instructions. `agentConfig` is read by
-    // `createOperation` below, so appending here still reaches the LLM.
-    if (workspaceInit.workspace.instructions.length) {
-      const block = workspaceInit.workspace.instructions
-        .map(
-          ({ content, source }) =>
-            `<project_instructions source="${source}">\n${content}\n</project_instructions>`,
-        )
-        .join('\n\n');
-      agentConfig.systemRole = agentConfig.systemRole
-        ? `${agentConfig.systemRole}\n\n${block}`
-        : block;
-      log(
-        'execAgent: injected %d project instruction file(s): %s',
-        workspaceInit.workspace.instructions.length,
-        workspaceInit.workspace.instructions.map((i) => i.source).join(', '),
-      );
-    }
-
-    // Precedence on name collision: project > db > agent-skills > builtin.
-    // Agent-skills carry the `agent-skills:` prefix in their `name`, so they
-    // can only collide with each other — but we still dedupe by name to keep
-    // a single shape for the SkillEngine input.
-    //
-    // Disabled skills are dropped here, not just rule-gated later: this
-    // `skills` array is the sole candidate pool SkillEngine/SkillResolver
-    // build `<available_skills>` from AND the pool `activateSkill` resolves
-    // against, so a disabled identifier absent here is neither listed nor
-    // activatable — mirrors the tool-manifest treatment above (installedPlugins/
-    // additionalManifests), which this array had never received.
-    //
-    // Shared runs only see skills allowed by the share configuration. The
-    // candidate pool must be trimmed here rather than left to
-    // `SkillEngine.generate`, which annotates activation state on its input
-    // rather than shrinking it. Reuse `filterPluginsByShareGate` (id-list
-    // intersection, not tool-specific) to keep this pool the single
-    // enforcement point — an empty/missing allowlist collapses it to nothing.
-    const shareAllowedSkillIds = shareGate
-      ? new Set(
-          filterPluginsByShareGate(
-            [...projectMetas, ...dbMetas, ...agentSkillMetas, ...builtinMetas].map(
-              (skill) => skill.identifier,
-            ),
-            shareGate,
-          ),
-        )
-      : undefined;
-    const seenNames = new Set<string>();
-    const skills = [...projectMetas, ...dbMetas, ...agentSkillMetas, ...builtinMetas].filter(
-      (skill) => {
-        if (disabledPluginIds.includes(skill.identifier)) return false;
-        if (shareAllowedSkillIds && !shareAllowedSkillIds.has(skill.identifier)) return false;
-        if (seenNames.has(skill.name)) return false;
-        seenNames.add(skill.name);
-        return true;
-      },
-    );
-
-    // Device-only builtin skills (agent-browser) are gated on the run's
-    // execution plan, not the compile-time `isDesktop` constant (always false
-    // on the server). Gate the static `<available_skills>` listing on the
-    // device-CAPABLE plan rather than `activeDeviceId`: `device-unrouted`
-    // runs let the model pick a device mid-run, and this skill set is built
-    // once per operation — gating on `activeDeviceId` would hide the skill
-    // forever in those runs. Activation/loading apply the same plan gate via
-    // `ToolExecutionContext.deviceCapable`; only actual command execution is
-    // gated at the device tool layer.
-    const skillEngine = new SkillEngine({
-      enableChecker: (skill) =>
-        shouldEnableBuiltinSkill(skill.identifier, {
-          canExecuteOnDevice: executionPlan ? isDeviceCapablePlan(executionPlan) : false,
-        }),
-      skills,
-    });
-    operationSkillSet = skillEngine.generate(agentPlugins ?? []);
-  } catch (error) {
-    log('execAgent: failed to build operationSkillSet: %O', error);
   }
 
-  // Resolve learned expertise once so every step in this operation uses the exact same snapshot.
-  // ContextEngine owns the Lab-controlled injection decision via enableExpertise.
-  const expertiseAgentId = appContext?.agentSignal?.agentId ?? resolvedAgentId;
-  let expertise;
-  try {
-    const expertiseModel = new ExpertiseModel(deps.db, deps.userId, deps.workspaceId);
-    expertise = await buildExpertiseContextSnapshot(expertiseModel, expertiseAgentId);
-  } catch (error) {
-    console.error('Failed to build expertise snapshot for agent:', expertiseAgentId, error);
+  // 18. Build OperationSkillSet via SkillEngine (see `buildOperationSkillSet`).
+  const operationSkillSet = isolatedVisitorUserId
+    ? undefined
+    : await buildOperationSkillSet(deps, {
+        activeDeviceId,
+        agentConfig,
+        agentPlugins,
+        autoSkillIds: ctx.autoSkillIds,
+        cloudSandboxAvailable: !!toolsResult.enabledToolIds?.includes(CloudSandboxIdentifier),
+        implicitBuiltinSkillIds: discovery.implicitBuiltinSkillIds,
+        disabledPluginIds,
+        executionPlan,
+        prompt,
+        resolvedAgentId,
+        selectedSkillIds: collectSelectedSkillIds(historyMessages, input.selectedSkillIds),
+        shareGate,
+        taskId: input.taskId,
+        workspaceInit,
+      });
+
+  await persistSelectedContext({
+    message: !runFromHistory ? userMessage : undefined,
+    skills: operationSkillSet?.skills,
+    manifests: Object.values(discovery.toolManifestMap),
+    update: deps.messageModel.update,
+  });
+
+  // 18b. A run with no skill to offer starts without the skill APIs of
+  // `builtin-skills`; its sandbox shell and `exportFile` stay. The full manifest
+  // waits in `deferredManifestMap` until a skill is installed mid-run.
+  const skillsToolSet: DeferUnusedSkillsToolParams['toolSet'] = toolSet;
+  if (
+    deferUnusedSkillsTool({
+      agentChatConfig: agentConfig.chatConfig,
+      allMessages,
+      evalAllowedTools: input.evalAllowedTools,
+      exclusivePluginIds: input.exclusivePluginIds,
+      isGoalTurn: isGoalPrompt(prompt),
+      isShareRun: Boolean(shareGate),
+      operationSkillSet,
+      toolSet: skillsToolSet,
+    })
+  ) {
+    log('execAgent: deferred the skill APIs of builtin-skills (no skill available or used)');
   }
+
+  const expertise = expertisePromise ? await expertisePromise : undefined;
 
   return {
     activatableToolIds,
     allMessages,
+    deferredManifestMap: skillsToolSet.deferredManifestMap,
     deviceSystemInfo,
     expertise,
     initialContext,
     operationSkillSet,
+    projectInstructions,
     userMemory,
   };
 };

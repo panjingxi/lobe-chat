@@ -26,6 +26,14 @@ describe('refineErrorCode', () => {
       ).toBe(AgentRuntimeErrorType.DatabasePersistError);
     });
 
+    it('refines a CLI Agent failure, but never back into the generic bucket', () => {
+      const errorType = AgentRuntimeErrorType.HeteroAgentRuntimeError;
+      expect(refineErrorCode({ errorType, message: 'Failed query: select 1' })).toBe(
+        AgentRuntimeErrorType.DatabasePersistError,
+      );
+      expect(refineErrorCode({ errorType, message: 'x.map is not a function' })).toBeUndefined();
+    });
+
     it('reclassifies an AgentRuntimeError-wrapped throw via its message', () => {
       expect(
         refineErrorCode({
@@ -172,6 +180,16 @@ describe('refineErrorCode', () => {
   });
 
   describe('HTTP-status fallback (no message match)', () => {
+    it('classifies a structured 413 as RequestBodyTooLarge', () => {
+      expect(
+        refineErrorCode({
+          errorType: AgentRuntimeErrorType.ProviderBizError,
+          httpStatus: 413,
+          message: 'opaque HTML response',
+        }),
+      ).toBe(AgentRuntimeErrorType.RequestBodyTooLarge);
+    });
+
     it('uses the structured status when the message carries no pattern', () => {
       expect(
         refineErrorCode({

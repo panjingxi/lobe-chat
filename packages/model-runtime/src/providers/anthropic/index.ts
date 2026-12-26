@@ -4,19 +4,31 @@ import {
   buildDefaultAnthropicPayload,
   createAnthropicCompatibleParams,
   createAnthropicCompatibleRuntime,
-} from '../../core/anthropicCompatibleFactory';
+  DEFAULT_ANTHROPIC_BASE_URL,
+  resolveAnthropicPricingOptions,
+} from '../../core/anthropicCompatible';
+import { withLongStepCacheTTL } from '../../core/protocols/anthropicMessages/longStepCacheTTL';
 import type { ChatStreamPayload } from '../../types';
 import { normalizeClaudeThinkingHistoryMessages } from './claudeThinkingHistory';
+import { resolveAnthropicEffort } from './modelId';
 
-const buildAnthropicPayload = (payload: ChatStreamPayload) => {
-  return buildDefaultAnthropicPayload({
+const buildAnthropicPayload = async (
+  payload: ChatStreamPayload,
+  options?: { baseURL?: string | null },
+) => {
+  const body = await buildDefaultAnthropicPayload({
     ...payload,
+    effort: resolveAnthropicEffort(payload.model, payload.effort, payload.reasoning_effort),
     messages: normalizeClaudeThinkingHistoryMessages(payload.messages),
   });
+
+  // A custom endpoint may reject `ttl` or ignore it, so only Anthropic's own API gets it.
+  return options?.baseURL === DEFAULT_ANTHROPIC_BASE_URL ? withLongStepCacheTTL(body) : body;
 };
 
 export const params = createAnthropicCompatibleParams({
   chatCompletion: {
+    getPricingOptions: resolveAnthropicPricingOptions,
     handlePayload: buildAnthropicPayload,
   },
   debug: {

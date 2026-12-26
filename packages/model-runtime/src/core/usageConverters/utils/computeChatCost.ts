@@ -1,5 +1,5 @@
-import { CREDITS_PER_DOLLAR, USD_TO_CNY } from '@lobechat/const/currency';
 import type { ModelTokensUsage } from '@lobechat/types';
+import { weighCacheWriteTokens } from '@lobechat/utils/pricing';
 import debug from 'debug';
 import type {
   FixedPricingUnit,
@@ -9,6 +9,9 @@ import type {
   PricingUnitName,
   TieredPricingUnit,
 } from 'model-bank';
+
+import { CREDITS_PER_DOLLAR, USD_TO_CNY } from '../../../const/currency';
+import { DEFAULT_CACHE_TTL } from '../../protocols/anthropicMessages/resolveCacheTTL';
 
 const log = debug('lobe-cost:computeChatPricing');
 
@@ -130,6 +133,26 @@ const resolveTextPricedAudioTokens = (
     context.hasDedicatedAudioInputUnit ? undefined : resolveInputAudioTokens(usage),
   );
 
+// reasoning tokens cost within output tokens
+const resolveOutputTokens = (usage: ModelTokensUsage) => {
+  const { outputTextTokens, totalOutputTokens, outputReasoningTokens = 0 } = usage;
+  const reasoningTokens = outputReasoningTokens;
+
+  if (typeof outputTextTokens === 'number') {
+    return outputTextTokens + reasoningTokens;
+  }
+
+  if (typeof totalOutputTokens === 'number') {
+    return totalOutputTokens;
+  }
+
+  if (typeof usage.outputReasoningTokens === 'number') {
+    return usage.outputReasoningTokens;
+  }
+
+  return undefined;
+};
+
 const UNIT_QUANTITY_RESOLVERS: Partial<Record<PricingUnitName, UnitQuantityResolver>> = {
   textInput: (usage, context) => {
     const toolTokens = usage.inputToolTokens ?? 0;
@@ -208,31 +231,14 @@ const UNIT_QUANTITY_RESOLVERS: Partial<Record<PricingUnitName, UnitQuantityResol
     return usage.inputCachedTokens;
   },
   textInput_cacheWrite: (usage) => usage.inputWriteCacheTokens,
-  // reasoning tokens cost within output tokens
-  textOutput: (usage) => {
-    const { outputTextTokens, totalOutputTokens, outputReasoningTokens = 0 } = usage;
-    const reasoningTokens = outputReasoningTokens;
-
-    if (typeof outputTextTokens === 'number') {
-      return outputTextTokens + reasoningTokens;
-    }
-
-    if (typeof totalOutputTokens === 'number') {
-      return totalOutputTokens;
-    }
-
-    if (typeof usage.outputReasoningTokens === 'number') {
-      return usage.outputReasoningTokens;
-    }
-
-    return undefined;
-  },
+  textOutput: resolveOutputTokens,
 
   imageInput: resolveInputImageTokens,
   imageInput_cacheRead: (usage) => usage.inputCachedImageTokens,
   imageOutput: (usage) => usage.outputImageTokens,
 
   videoInput: resolveInputVideoTokens,
+  videoGeneration: (usage) => usage.outputVideoTokens,
 
   imageGeneration: () => undefined,
 
@@ -302,35 +308,100 @@ const computeTieredCredits = (
   return { credits, segments };
 };
 
+/**
+ * Lookup params a chat card can key on the request's own usage. Callers never pass these:
+ * the ranges are in million tokens (e.g. `[0.032, 0.128]`) and the thinking flag is
+ * `[true]`/`[false]`, so they are resolved here from the reported token counts.
+ */
+const resolveUsageLookupParam = (
+  param: string,
+  usage: ModelTokensUsage,
+): number | boolean | undefined => {
+  switch (param) {
+    // Providers such as Qwen pick the input tier from the whole prompt, cached part included.
+    case 'textInputRange': {
+      return usage.totalInputTokens ?? usage.inputTextTokens;
+    }
+    case 'textOutputRange': {
+      return resolveOutputTokens(usage);
+    }
+    // Thinking output is only billed at the thinking rate when the model actually reasoned.
+    case 'thinkingMode': {
+      return (usage.outputReasoningTokens ?? 0) > 0;
+    }
+  }
+};
+
+const RANGE_SEGMENT = /^\[\s*([\d.]+)\s*,\s*([\d.]+|infinity)\s*\]$/;
+const LITERAL_SEGMENT = /^\[([^,]*)\]$/;
+
+/**
+ * Matches one `_`-separated lookup key segment against a param value.
+ * Ranges are left-open and right-closed (`(lo, hi]`, with 0 included), matching vendor
+ * wording such as "32K < tokens ≤ 128K".
+ */
+const matchesKeySegment = (segment: string, value: string | number | boolean) => {
+  const range = RANGE_SEGMENT.exec(segment);
+  if (range) {
+    if (typeof value !== 'number') return false;
+    const millions = value / 1_000_000;
+    const lower = Number(range[1]);
+    const upper = range[2] === 'infinity' ? Number.POSITIVE_INFINITY : Number(range[2]);
+
+    return (millions > lower || (lower === 0 && millions === 0)) && millions <= upper;
+  }
+
+  const literal = LITERAL_SEGMENT.exec(segment);
+  if (literal) return literal[1] === String(value);
+
+  return segment === String(value);
+};
+
 const resolveLookupKey = (
   unit: LookupPricingUnit,
+  usage: ModelTokensUsage,
   options: ComputeChatCostOptions | undefined,
 ): { key?: string; missingParams?: string[] } => {
   if (!unit.lookup?.pricingParams?.length) return { key: undefined };
 
   const missingParams: string[] = [];
-  const params = unit.lookup.pricingParams.map((param) => {
-    const source = options?.lookupParams?.[param];
-    if (source === undefined || source === null) {
-      missingParams.push(param);
-      return 'undefined';
-    }
+  const values = unit.lookup.pricingParams.map((param) => {
+    // Paths that never resolve a TTL (e.g. OpenAI-compatible providers falling back to an
+    // Anthropic card) still write to the cache, which the API does for its default 5 minutes.
+    const source =
+      options?.lookupParams?.[param] ??
+      (param === 'ttl' && DEFAULT_CACHE_TTL in unit.lookup.prices
+        ? DEFAULT_CACHE_TTL
+        : resolveUsageLookupParam(param, usage));
+    if (source === undefined || source === null) missingParams.push(param);
 
-    if (typeof source === 'boolean') return String(source);
-    return String(source);
+    return source;
   });
 
   if (missingParams.length > 0) return { key: undefined, missingParams };
 
-  return { key: params.join('_') };
+  const resolvedValues = values as Array<string | number | boolean>;
+  const exactKey = resolvedValues.map(String).join('_');
+  if (exactKey in unit.lookup.prices) return { key: exactKey };
+
+  const matchedKey = Object.keys(unit.lookup.prices).find((key) => {
+    const segments = key.split('_');
+    return (
+      segments.length === resolvedValues.length &&
+      segments.every((segment, index) => matchesKeySegment(segment, resolvedValues[index]))
+    );
+  });
+
+  return { key: matchedKey ?? exactKey };
 };
 
 const computeLookupCredits = (
   unit: LookupPricingUnit,
   quantity: number,
+  usage: ModelTokensUsage,
   options: ComputeChatCostOptions | undefined,
 ): { credits: number; issues?: PricingComputationIssue; key?: string } => {
-  const { key, missingParams } = resolveLookupKey(unit, options);
+  const { key, missingParams } = resolveLookupKey(unit, usage, options);
 
   if (missingParams && missingParams.length > 0) {
     return {
@@ -375,9 +446,50 @@ const resolveQuantity = (
   usage: ModelTokensUsage,
   context: UnitQuantityResolverContext,
 ) => {
+  // Character-billed units (e.g. TTS) count input characters instead of tokens.
+  if (unit.unit === 'millionCharacters') {
+    return unit.name === 'textInput' ? usage.inputCharacters : undefined;
+  }
+
   const resolver = UNIT_QUANTITY_RESOLVERS[unit.name as PricingUnitName];
   const quantity = resolver?.(usage, context);
   return typeof quantity === 'number' ? quantity : undefined;
+};
+
+/**
+ * Splits cache writes between the TTL prices a lookup card quotes. Everything else, including
+ * writes whose split is unknown, is priced as one quantity with the caller's params.
+ */
+const resolveLookupPortions = (
+  unit: LookupPricingUnit,
+  quantity: number,
+  usage: ModelTokensUsage,
+  options: ComputeChatCostOptions | undefined,
+): { options: ComputeChatCostOptions | undefined; quantity: number }[] => {
+  const oneHourTokens = usage.inputWriteCacheTokens1h;
+  if (
+    unit.name !== 'textInput_cacheWrite' ||
+    oneHourTokens === undefined ||
+    !unit.lookup.pricingParams.includes('ttl')
+  ) {
+    return [{ options, quantity }];
+  }
+
+  // A card may quote the default TTL alone.
+  if (!('1h' in unit.lookup.prices)) {
+    const lookupParams = { ...options?.lookupParams, ttl: DEFAULT_CACHE_TTL };
+    return [{ options: { ...options, lookupParams }, quantity: weighCacheWriteTokens(usage) }];
+  }
+
+  return [
+    { quantity: quantity - oneHourTokens, ttl: DEFAULT_CACHE_TTL },
+    { quantity: oneHourTokens, ttl: '1h' },
+  ]
+    .filter((portion) => portion.quantity > 0)
+    .map(({ quantity, ttl }) => ({
+      options: { ...options, lookupParams: { ...options?.lookupParams, ttl } },
+      quantity,
+    }));
 };
 
 /**
@@ -425,12 +537,16 @@ export const computeChatCost = (
     const quantity = resolveQuantity(unit, usage, resolverContext);
     if (quantity === undefined) continue;
 
+    // Only lookup cards can quote a 1h cache-write price; the others quote the 5m one.
+    const pricedQuantity =
+      unit.name === 'textInput_cacheWrite' ? weighCacheWriteTokens(usage) : quantity;
+
     if (unit.strategy === 'fixed') {
-      if (unit.unit !== 'millionTokens')
+      if (unit.unit !== 'millionTokens' && unit.unit !== 'millionCharacters')
         throw new Error(`Unsupported chat pricing unit: ${unit.unit}`);
 
       const fixedUnit = unit as FixedPricingUnit;
-      const rawCredits = computeFixedCredits(fixedUnit, quantity);
+      const rawCredits = computeFixedCredits(fixedUnit, pricedQuantity);
       const usdCredits = toUSDCredits(rawCredits, currency, usdToCnyRate);
       breakdown.push({
         cost: creditsToUSD(usdCredits),
@@ -449,7 +565,7 @@ export const computeChatCost = (
       const tierQuantity = usage.totalInputTokens ?? usage.inputTextTokens;
       const { credits: rawCredits, segments } = computeTieredCredits(
         tieredUnit,
-        quantity,
+        pricedQuantity,
         tierQuantity,
       );
       const usdCredits = toUSDCredits(rawCredits, currency, usdToCnyRate);
@@ -466,23 +582,25 @@ export const computeChatCost = (
 
     if (unit.strategy === 'lookup') {
       const lookupUnit = unit as LookupPricingUnit;
-      const {
-        credits: rawCredits,
-        key,
-        issues: lookupIssue,
-      } = computeLookupCredits(lookupUnit, quantity, options);
+      for (const portion of resolveLookupPortions(lookupUnit, quantity, usage, options)) {
+        const {
+          credits: rawCredits,
+          key,
+          issues: lookupIssue,
+        } = computeLookupCredits(lookupUnit, portion.quantity, usage, portion.options);
 
-      if (lookupIssue) issues.push(lookupIssue);
+        if (lookupIssue) issues.push(lookupIssue);
 
-      const usdCredits = toUSDCredits(rawCredits, currency, usdToCnyRate);
-      breakdown.push({
-        cost: creditsToUSD(usdCredits),
-        credits: usdCredits,
-        lookupKey: key,
-        quantity,
-        currency,
-        unit,
-      });
+        const usdCredits = toUSDCredits(rawCredits, currency, usdToCnyRate);
+        breakdown.push({
+          cost: creditsToUSD(usdCredits),
+          credits: usdCredits,
+          lookupKey: key,
+          quantity: portion.quantity,
+          currency,
+          unit,
+        });
+      }
       continue;
     }
 

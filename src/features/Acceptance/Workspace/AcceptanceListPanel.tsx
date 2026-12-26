@@ -1,35 +1,29 @@
 'use client';
 
+import type { DraggablePanelProps, DropdownItem } from '@lobehub/ui';
 import {
   Accordion,
-  AccordionItem,
+  ActionIcon,
+  Button,
   Center,
+  Checkbox,
   DraggablePanel,
   DraggablePanelContainer,
-  type DraggablePanelProps,
+  DropdownMenu,
   Empty,
   Flexbox,
   Icon,
-} from '@lobehub/ui';
-import type { DropdownItem } from '@lobehub/ui/base-ui';
-import {
-  ActionIcon,
-  Button,
-  Checkbox,
-  confirmModal,
-  DropdownMenu,
   Text,
   toast,
-} from '@lobehub/ui/base-ui';
+} from '@lobehub/ui';
+import { cssVar } from '@lobehub/ui/stylex/cssVar.stylex';
+import * as stylex from '@stylexjs/stylex';
 import { useDebounce } from 'ahooks';
-import { createStaticStyles, cssVar } from 'antd-style';
 import isEqual from 'fast-deep-equal';
 import {
   ArrowLeft,
-  Check,
   CircleDashed,
   FolderClosed,
-  Group,
   ListChecks,
   ListFilter,
   MoreHorizontal,
@@ -40,34 +34,49 @@ import {
 import type { ReactNode } from 'react';
 import { memo, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useParams } from 'react-router';
+import { useParams } from 'react-router';
 
+import { useActiveWorkspaceId } from '@/business/client/hooks/useActiveWorkspaceId';
+import { ICON_SIZE } from '@/const/iconSize';
 import { SkeletonList } from '@/features/NavPanel/components/SkeletonList';
+import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
 import { useLocalStorageState } from '@/hooks/useLocalStorageState';
-import { mutate as globalMutate } from '@/libs/swr';
-import { verifyKeys } from '@/libs/swr/keys';
 import type { AcceptanceStatusOverride } from '@/services/verify';
 import { verifyService } from '@/services/verify';
 import { useGlobalStore } from '@/store/global';
 import { systemStatusSelectors } from '@/store/global/selectors';
+import { useVerifyStore } from '@/store/verify';
+import { densityTokens } from '@/styles/density.stylex';
+import { sx } from '@/styles/sx';
 
 import { useAcceptanceList, useAcceptanceListInfinite } from '../hooks';
-import { acceptanceHomePath } from '../Viewer/routes';
+import { acceptanceHomePath, useAcceptanceRouteBase } from '../Viewer/routes';
 import type { AcceptanceStatusAction } from '../Viewer/statusActions';
 import AcceptanceBatchBar from './AcceptanceBatchBar';
+import { openAcceptanceDeleteConfirm } from './AcceptanceDeleteConfirm';
 import {
   acceptanceListEmptyVariant,
+  type AcceptanceListFacets,
   type AcceptanceListFilter,
+  acceptanceProjectScopeKey,
+  DEFAULT_ACCEPTANCE_LIST_FACETS,
   DEFAULT_ACCEPTANCE_LIST_FILTER,
+  effectiveAcceptanceListFacets,
+  isAcceptanceListFacetsNarrowed,
+  normalizeAcceptanceListFacets,
   normalizeAcceptanceListFilter,
+  resetAcceptanceListFacets,
 } from './acceptanceListFilter';
 import AcceptanceRow from './AcceptanceRow';
+import AcceptanceScopeSwitcher from './AcceptanceScopeSwitcher';
 import {
   acceptanceBatchTargets,
   acceptanceProjectTargets,
+  acceptanceRedirectAfterDelete,
   acceptanceSelectAllState,
   chunkAcceptanceBatch,
   nextAcceptanceSelectAll,
+  rangeAcceptanceSelection,
   toggleAcceptanceSelection,
   visibleAcceptanceSelection,
 } from './batchSelection';
@@ -77,14 +86,16 @@ import {
   expandedAcceptanceGroupKeys,
   groupAcceptanceList,
   nextCollapsedGroupKeys,
-  normalizeAcceptanceGroupMode,
+  resolveAcceptanceGroupMode,
   shouldRenderAcceptanceGroups,
 } from './groupAcceptanceList';
+import { useAcceptanceListFilterMenu } from './useAcceptanceListFilterMenu';
 import type { ReportPanelExpand } from './useReportPanelExpand';
 
 const PANEL_MIN = 260;
 const PANEL_MAX = 420;
 const ACCEPTANCE_LIST_FILTER_STORAGE_KEY = 'lobehub-acceptance-list-filter';
+const ACCEPTANCE_LIST_FACETS_STORAGE_KEY = 'lobehub-acceptance-list-facets';
 const ACCEPTANCE_GROUP_MODE_STORAGE_KEY = 'lobehub-acceptance-group-mode';
 /** Pull the next page before the sentinel is actually on screen. */
 const LOAD_MORE_ROOT_MARGIN = '240px';
@@ -98,179 +109,155 @@ const EMPTY_FILTER_KEYS = {
   completed: 'acceptance.workspace.filters.empty.completed',
 } as const satisfies Record<Exclude<AcceptanceListFilter, 'all'>, string>;
 
-const styles = createStaticStyles(({ css }) => ({
-  panel: css`
-    height: 100%;
-    background: ${cssVar.colorBgLayout};
-  `,
-  head: css`
-    flex: none;
-    padding-block: 14px 6px;
-    padding-inline: 12px;
-  `,
-  headWithBrand: css`
-    flex: none;
-    padding-block: 0 6px;
-    padding-inline: 12px;
-  `,
-  titleRow: css`
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding-inline: 4px;
-  `,
-  titleRowWithBrand: css`
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-
-    min-height: 48px;
-    padding-inline: 4px;
-  `,
-  collapseBtn: css`
-    cursor: pointer;
-
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-
-    width: 26px;
-    height: 26px;
-    border: none;
-    border-radius: 4px;
-
-    color: ${cssVar.colorTextTertiary};
-
-    background: none;
-
-    &:hover {
-      color: ${cssVar.colorText};
-      background: ${cssVar.colorFillTertiary};
-    }
-  `,
-  search: css`
-    display: flex;
-    gap: 7px;
-    align-items: center;
-
-    height: 32px;
-    padding-inline: 10px;
-    border: 1px solid ${cssVar.colorBorderSecondary};
-    border-radius: ${cssVar.borderRadius};
-
-    background: ${cssVar.colorBgContainer};
-
-    svg {
-      flex: none;
-      color: ${cssVar.colorTextQuaternary};
-    }
-
-    input {
-      width: 100%;
-      min-width: 0;
-      border: none;
-
-      font-size: 13px;
-      color: ${cssVar.colorText};
-
-      background: none;
-      outline: none;
-
-      &::placeholder {
-        color: ${cssVar.colorTextQuaternary};
-      }
-    }
-  `,
-  searchRow: css`
-    display: flex;
-    gap: 4px;
-    align-items: center;
-
-    margin-block: 8px 4px;
-    margin-inline: 4px;
-
-    > label {
-      flex: 1;
-      min-width: 0;
-    }
-  `,
-  filterButton: css`
-    flex: none;
-  `,
-  selectionRow: css`
-    display: flex;
-    gap: 6px;
-    align-items: center;
-
-    margin-block: 2px 4px;
-    margin-inline: 4px;
-
-    font-size: 12px;
-  `,
-  searchEmpty: css`
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    align-items: flex-start;
-
-    padding-block: 24px;
-    padding-inline: 12px;
-  `,
-  searchEmptyMsg: css`
-    font-size: 12px;
-    line-height: 1.6;
-    color: ${cssVar.colorTextTertiary};
-    word-break: break-word;
-  `,
-  list: css`
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-
-    padding-block: 6px 16px;
-    padding-inline: 8px;
-  `,
-  groupList: css`
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  `,
-  groupTitle: css`
-    display: inline-flex;
-    gap: 8px;
-    align-items: center;
-
-    font-size: 14px;
-    color: ${cssVar.colorTextSecondary};
-  `,
-  emptyState: css`
-    height: 100%;
-    min-height: 240px;
-    padding-block: 24px;
-    padding-inline: 16px;
-  `,
-  retryBtn: css`
-    cursor: pointer;
-
-    padding-block: 4px;
-    padding-inline: 10px;
-    border: 1px solid ${cssVar.colorBorder};
-    border-radius: 4px;
-
-    font-size: 12px;
-    color: ${cssVar.colorTextSecondary};
-
-    background: ${cssVar.colorBgContainer};
-
-    &:hover {
-      border-color: ${cssVar.colorTextTertiary};
-      color: ${cssVar.colorText};
-    }
-  `,
-}));
+const styles = stylex.create({
+  panel: {
+    height: '100%',
+    backgroundColor: cssVar.colorBgLayout,
+    backgroundImage: 'none',
+  },
+  head: {
+    flex: 'none',
+    paddingBlockStart: '14px',
+    paddingBlockEnd: '6px',
+    paddingInline: densityTokens['--lobe-density-content-gap'],
+  },
+  headWithBrand: {
+    flex: 'none',
+    paddingBlockStart: 0,
+    paddingBlockEnd: '6px',
+    paddingInline: densityTokens['--lobe-density-content-gap'],
+  },
+  titleRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingInline: '4px',
+  },
+  titleRowWithBrand: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: '48px',
+    paddingInline: '4px',
+  },
+  collapseBtn: {
+    cursor: 'pointer',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '26px',
+    height: '26px',
+    borderStyle: 'none',
+    borderRadius: '4px',
+    color: { 'default': cssVar.colorTextTertiary, ':hover': cssVar.colorText },
+    backgroundColor: { 'default': 'transparent', ':hover': cssVar.colorFillTertiary },
+    backgroundImage: 'none',
+  },
+  search: {
+    display: 'flex',
+    gap: '7px',
+    alignItems: 'center',
+    /* The only child label of the search row: it takes the row's free width. */
+    flex: '1',
+    minWidth: '0',
+    height: '32px',
+    paddingInline: '10px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: cssVar.colorBorderSecondary,
+    borderRadius: cssVar.borderRadius,
+    backgroundColor: cssVar.colorBgContainer,
+    backgroundImage: 'none',
+  },
+  searchIcon: { flex: 'none', color: cssVar.colorTextQuaternary },
+  searchInput: {
+    'width': '100%',
+    'minWidth': '0',
+    'borderStyle': 'none',
+    'fontSize': '13px',
+    'color': cssVar.colorText,
+    'backgroundColor': 'transparent',
+    'backgroundImage': 'none',
+    'outline': 'none',
+    '::placeholder': { color: cssVar.colorTextQuaternary },
+  },
+  searchRow: {
+    display: 'flex',
+    gap: '4px',
+    alignItems: 'center',
+    marginBlockStart: '8px',
+    marginBlockEnd: '4px',
+    marginInline: '4px',
+  },
+  filterButton: { flex: 'none' },
+  selectionRow: {
+    display: 'flex',
+    gap: '6px',
+    alignItems: 'center',
+    marginBlockStart: '2px',
+    marginBlockEnd: '4px',
+    marginInline: '4px',
+    fontSize: '12px',
+  },
+  searchEmpty: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '10px',
+    alignItems: 'flex-start',
+    paddingBlock: '24px',
+    paddingInline: densityTokens['--lobe-density-content-gap'],
+  },
+  searchEmptyMsg: {
+    fontSize: '12px',
+    lineHeight: 1.6,
+    color: cssVar.colorTextTertiary,
+    wordBreak: 'break-word',
+  },
+  list: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    paddingBlockStart: '6px',
+    paddingBlockEnd: densityTokens['--lobe-density-card-padding'],
+    paddingInline: '8px',
+  },
+  groupList: { display: 'flex', flexDirection: 'column', gap: '2px' },
+  groupTitle: {
+    display: 'inline-flex',
+    gap: '8px',
+    alignItems: 'center',
+    fontSize: densityTokens['--lobe-density-font-size'],
+    color: cssVar.colorTextSecondary,
+  },
+  emptyState: {
+    height: '100%',
+    minHeight: '240px',
+    paddingBlock: '24px',
+    paddingInline: densityTokens['--lobe-density-card-padding'],
+  },
+  retryBtn: {
+    cursor: 'pointer',
+    paddingBlock: '4px',
+    paddingInline: '10px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: { 'default': cssVar.colorBorder, ':hover': cssVar.colorTextTertiary },
+    borderRadius: '4px',
+    fontSize: '12px',
+    color: { 'default': cssVar.colorTextSecondary, ':hover': cssVar.colorText },
+    backgroundColor: cssVar.colorBgContainer,
+    backgroundImage: 'none',
+  },
+});
 
 interface AcceptanceListPanelProps extends ReportPanelExpand {
   headerLeading?: ReactNode;
+  /**
+   * Rendered inside a host that already supplies the collection title and the
+   * way to dismiss it (the shell top bar plus its drawer). Drops the panel's
+   * own resizable frame and title row so the title is not stated twice.
+   */
+  hosted?: boolean;
   /**
    * The per-project entries, as MENU ITEMS. Injected by the main app rather
    * than imported here: they open the create-project modal and navigate to
@@ -289,9 +276,10 @@ interface AcceptanceListPanelProps extends ReportPanelExpand {
  * same persisted panel-width preference so the two surfaces read as one family.
  */
 const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
-  ({ expand, headerLeading, isNarrow, projectActionItems, projectId, setExpand }) => {
+  ({ expand, headerLeading, hosted, isNarrow, projectActionItems, projectId, setExpand }) => {
     const { t } = useTranslation('verify');
-    const navigate = useNavigate();
+    const navigate = useWorkspaceAwareNavigate();
+    const routeBase = useAcceptanceRouteBase();
     const { acceptanceId } = useParams<{ acceptanceId: string }>();
 
     const [query, setQuery] = useState('');
@@ -306,8 +294,25 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
       ACCEPTANCE_GROUP_MODE_STORAGE_KEY,
       DEFAULT_ACCEPTANCE_GROUP_MODE,
     );
+    const [storedFacets, setStoredFacets] = useLocalStorageState<AcceptanceListFacets>(
+      ACCEPTANCE_LIST_FACETS_STORAGE_KEY,
+      DEFAULT_ACCEPTANCE_LIST_FACETS,
+    );
     const filter = normalizeAcceptanceListFilter(storedFilter);
-    const groupMode = normalizeAcceptanceGroupMode(storedGroupMode);
+    // A project choice is only meaningful in the workspace it was made in.
+    const workspaceId = useActiveWorkspaceId();
+    const facets = normalizeAcceptanceListFacets(
+      storedFacets,
+      acceptanceProjectScopeKey(workspaceId),
+    );
+    const facetsNarrowed = isAcceptanceListFacetsNarrowed(facets, projectId);
+    const {
+      projectId: listProjectId,
+      scope,
+      source,
+    } = effectiveAcceptanceListFacets(facets, projectId);
+    const listQuery = { projectId: listProjectId, scope, source };
+    const groupMode = resolveAcceptanceGroupMode(storedGroupMode, projectId);
     const debouncedQuery = useDebounce(query.trim(), { wait: 300 });
     const trimmedQuery = query.trim();
     const searching = Boolean(debouncedQuery);
@@ -317,8 +322,8 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
     // WHOLE owned set — a paged search would only ever match what had scrolled
     // in, and would report an exhausted list while the match sat on page four.
     const search = useAcceptanceList(searching, {
+      ...listQuery,
       filter,
-      projectId,
       q: debouncedQuery || undefined,
     });
     const {
@@ -327,8 +332,9 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
       isLoadingMore,
       items: pagedItems,
       loadMore,
+      loadMoreError,
       ...pagedRest
-    } = useAcceptanceListInfinite(searching ? null : filter, projectId);
+    } = useAcceptanceListInfinite(searching ? null : filter, listQuery);
 
     const items = searching ? (search.data ?? []) : pagedItems;
     const error = searching ? search.error : pagedRest.error;
@@ -344,6 +350,7 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
     });
     const emptyVariant = acceptanceListEmptyVariant({
       allListEmpty: allProbe.data ? allProbe.data.length === 0 : undefined,
+      facetsNarrowed,
       filter,
       searching: Boolean(trimmedQuery),
     });
@@ -376,13 +383,18 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
 
     const [selecting, setSelecting] = useState(false);
     const [selected, setSelected] = useState<string[]>([]);
+    const [anchorId, setAnchorId] = useState<string | null>(null);
     const [batchPending, setBatchPending] = useState(false);
-    const selectedVisible = visibleAcceptanceSelection(selected, items);
-    const selectAllState = acceptanceSelectAllState(items.length, selectedVisible.length);
+    // Someone else's acceptance (a participated row) cannot be swept: the
+    // batch writes would refuse it, so it never enters the selection at all.
+    const selectableItems = items.filter((item) => item.canManage);
+    const selectedVisible = visibleAcceptanceSelection(selected, selectableItems);
+    const selectAllState = acceptanceSelectAllState(selectableItems.length, selectedVisible.length);
 
     const leaveSelecting = () => {
       setSelecting(false);
       setSelected([]);
+      setAnchorId(null);
     };
 
     /**
@@ -401,7 +413,9 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
       failedIds: string[],
     ) => {
       await mutate();
-      await Promise.all(changedIds.map((id) => globalMutate(verifyKeys.acceptanceBundle(id))));
+      await Promise.all(
+        changedIds.map((id) => useVerifyStore.getState().refreshAcceptanceBundle(id)),
+      );
 
       const attempted = new Set(attemptedIds);
       let remaining: string[] = [];
@@ -537,15 +551,9 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
       const targets = selectedVisible;
       if (targets.length === 0) return;
 
-      confirmModal({
-        cancelText: t('actions.cancel'),
-        content: t('acceptance.workspace.batch.deleteConfirmDescription', {
-          count: targets.length,
-        }),
-        okButtonProps: { danger: true },
-        okText: t('actions.delete'),
-        title: t('acceptance.workspace.batch.deleteConfirmTitle', { count: targets.length }),
-        onOk: async () => {
+      openAcceptanceDeleteConfirm({
+        ids: targets,
+        onDelete: async (purge) => {
           setBatchPending(true);
           try {
             // `allSettled`, never `all`: a rejected chunk must not hide the ones
@@ -554,8 +562,11 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
             // chunk had just removed.
             const chunks = chunkAcceptanceBatch(targets);
             const settled = await Promise.allSettled(
-              chunks.map((chunk) => verifyService.deleteAcceptanceBatch(chunk)),
+              chunks.map((chunk) => verifyService.deleteAcceptanceBatch(chunk, purge)),
             );
+
+            if (settled.every((part): part is PromiseRejectedResult => part.status === 'rejected'))
+              throw settled[0].reason;
 
             let deleted = 0;
             const failedIds: string[] = [];
@@ -569,15 +580,24 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
               failedIds.push(...chunks[index]);
             });
 
+            // Every row that did not fail is gone server-side; drop it from the
+            // persisted lists too so a reload cannot repaint it.
+            const failed = new Set(failedIds);
+            useVerifyStore
+              .getState()
+              .removeAcceptancesFromLists(targets.filter((id) => !failed.has(id)));
+
             // The open acceptance just stopped existing — leave its dead route
             // rather than letting the detail pane render a 404.
-            if (acceptanceId && targets.includes(acceptanceId) && !failedIds.includes(acceptanceId))
-              navigate(acceptanceHomePath(), { replace: true });
+            const redirect = acceptanceRedirectAfterDelete(
+              acceptanceId,
+              targets,
+              failedIds,
+              routeBase,
+            );
+            if (redirect) navigate(redirect, { replace: true });
             await settleBatch(targets, [], failedIds);
             reportBatch(deleted, targets.length, 'acceptance.workspace.batch.deleteSuccess');
-          } catch (cause) {
-            console.error('[acceptance:batchDelete]', cause);
-            toast.error(t('acceptance.workspace.batch.error'));
           } finally {
             setBatchPending(false);
           }
@@ -587,54 +607,52 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
 
     // Grouping by project already names it in the header; every other mode has
     // to carry it on the row or the affiliation is simply not on screen.
-    const showRowProject = groupMode !== 'project';
+    // Inside a project every row belongs to it, so naming the project again is noise.
+    const showRowProject = !projectId && groupMode !== 'project';
+    // "Created by me" makes every row the viewer's own, so the avatar adds nothing.
+    const showRowCreator = scope !== 'created';
 
-    const rowSelectionProps = (id: string) =>
-      selecting
-        ? {
-            selectable: true,
-            selected: selectedVisible.includes(id),
-            onToggleSelect: () =>
-              setSelected((previous) => toggleAcceptanceSelection(previous, id)),
-          }
-        : undefined;
+    const orderedIds = (showGroups ? groups.flatMap((group) => group.items) : items)
+      .filter((item) => item.canManage)
+      .map((item) => item.id);
+
+    // Shift/⌘-click on a row while browsing enters selection on the spot: a
+    // shift range starts from the open record, a ⌘ pick from nothing.
+    const pickRow = (id: string, shift: boolean) => {
+      if (!selecting) {
+        setSelecting(true);
+        setSelected(
+          shift ? rangeAcceptanceSelection(orderedIds, acceptanceId ?? null, id, []) : [id],
+        );
+        setAnchorId(id);
+        return;
+      }
+      if (shift) {
+        setSelected((previous) => rangeAcceptanceSelection(orderedIds, anchorId, id, previous));
+        return;
+      }
+      setSelected((previous) => toggleAcceptanceSelection(previous, id));
+      setAnchorId(id);
+    };
+
+    const rowSelectionProps = (item: { canManage: boolean; id: string }) => ({
+      selectable: selecting && item.canManage,
+      selected: selecting && selectedVisible.includes(item.id),
+      onToggleSelect: item.canManage ? (shift: boolean) => pickRow(item.id, shift) : undefined,
+    });
 
     // Grouping shares the filter's popover rather than taking a fourth icon in a
     // 260px header: both answer "what does this list show me", and one of them
     // is a preference the user sets once.
-    const filterItems: DropdownItem[] = [
-      ...(
-        [
-          ['active', t('acceptance.workspace.filters.active')],
-          ['all', t('acceptance.workspace.filters.all')],
-          ['completed', t('acceptance.workspace.filters.completed')],
-        ] as const
-      ).map(([key, label]) => ({
-        icon: <Icon icon={Check} style={{ opacity: filter === key ? 1 : 0 }} />,
-        key,
-        label,
-        onClick: () => setStoredFilter(key),
-      })),
-      { type: 'divider' as const },
-      {
-        children: (
-          [
-            ['project', t('acceptance.workspace.groups.byProject')],
-            ['status', t('acceptance.workspace.groups.byStatus')],
-            ['time', t('acceptance.workspace.groups.byTime')],
-            ['none', t('acceptance.workspace.groups.byNone')],
-          ] as const
-        ).map(([key, label]) => ({
-          icon: <Icon icon={Check} style={{ opacity: groupMode === key ? 1 : 0 }} />,
-          key,
-          label,
-          onClick: () => setStoredGroupMode(key),
-        })),
-        icon: <Icon icon={Group} />,
-        key: 'group-mode',
-        label: t('acceptance.workspace.groups.mode'),
-      },
-    ];
+    const filterItems = useAcceptanceListFilterMenu({
+      facets,
+      filter,
+      groupMode,
+      hostProjectId: projectId,
+      setFacets: setStoredFacets,
+      setFilter: setStoredFilter,
+      setGroupMode: setStoredGroupMode,
+    });
 
     // One overflow menu for everything the header offers. Multi-select used to
     // sit outside as its own icon; a 260px header cannot carry a fourth control
@@ -666,22 +684,11 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
       updateSystemStatus({ verifyReportPanelWidth: w });
     };
 
-    return (
-      <DraggablePanel
-        className={styles.panel}
-        defaultSize={{ width: panelWidth }}
-        expand={expand}
-        maxWidth={PANEL_MAX}
-        minWidth={PANEL_MIN}
-        mode={isNarrow ? 'float' : 'fixed'}
-        placement={'left'}
-        size={{ height: '100%', width: panelWidth }}
-        onExpandChange={setExpand}
-        onSizeChange={handleSizeChange}
-      >
-        <DraggablePanelContainer style={{ flex: 'none', height: '100%', minWidth: PANEL_MIN }}>
-          <div className={headerLeading ? styles.headWithBrand : styles.head}>
-            <div className={headerLeading ? styles.titleRowWithBrand : styles.titleRow}>
+    const body = (
+      <>
+        <div {...stylex.props(headerLeading ? styles.headWithBrand : styles.head)}>
+          {!hosted && (
+            <div {...stylex.props(headerLeading ? styles.titleRowWithBrand : styles.titleRow)}>
               <Flexbox
                 horizontal
                 align={'center'}
@@ -700,214 +707,258 @@ const AcceptanceListPanel = memo<AcceptanceListPanelProps>(
                 <Text ellipsis strong style={{ fontSize: 15, minWidth: 0 }}>
                   {t('acceptance.workspace.title')}
                 </Text>
+                {!projectId && <AcceptanceScopeSwitcher />}
               </Flexbox>
               <button
                 aria-label={t('workspace.collapse')}
-                className={styles.collapseBtn}
+                {...stylex.props(styles.collapseBtn)}
                 title={t('workspace.collapse')}
                 type={'button'}
                 onClick={() => setExpand(false)}
               >
-                <Icon icon={PanelLeftClose} size={16} />
+                <Icon icon={PanelLeftClose} size={ICON_SIZE.md} />
               </button>
             </div>
-            <div className={styles.searchRow}>
-              <label className={styles.search}>
-                <Icon icon={Search} size={13} />
-                <input
-                  placeholder={t('workspace.search')}
-                  type={'search'}
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                />
-              </label>
-              <DropdownMenu items={filterItems} placement={'bottomRight'}>
-                <ActionIcon
-                  active={filter !== 'all'}
-                  className={styles.filterButton}
-                  icon={ListFilter}
-                  size={'small'}
-                  title={t('acceptance.workspace.filters.title')}
-                />
-              </DropdownMenu>
-              <DropdownMenu items={overflowItems} placement={'bottomRight'}>
-                <ActionIcon
-                  active={selecting}
-                  className={styles.filterButton}
-                  icon={MoreHorizontal}
-                  size={'small'}
-                  title={t('acceptance.workspace.actions.more')}
-                />
-              </DropdownMenu>
-            </div>
-            {selecting && (
-              <div className={styles.selectionRow}>
-                <Checkbox
-                  checked={selectAllState === 'all'}
-                  disabled={items.length === 0}
-                  indeterminate={selectAllState === 'partial'}
-                  onChange={() =>
-                    setSelected((previous) => nextAcceptanceSelectAll(previous, items))
-                  }
-                >
-                  {t('acceptance.workspace.batch.selectAll')}
-                </Checkbox>
-                <Flexbox flex={1} />
-                <Text fontSize={12} type={'secondary'}>
-                  {t('acceptance.workspace.batch.selected', { count: selectedVisible.length })}
-                </Text>
-                <Button size={'small'} type={'text'} onClick={leaveSelecting}>
-                  {t('acceptance.workspace.batch.exit')}
-                </Button>
-              </div>
-            )}
+          )}
+          <div {...stylex.props(styles.searchRow)}>
+            <label {...stylex.props(styles.search)}>
+              <Icon
+                className={stylex.props(styles.searchIcon).className}
+                icon={Search}
+                size={ICON_SIZE.xs}
+              />
+              <input
+                {...stylex.props(styles.searchInput)}
+                placeholder={t('workspace.search')}
+                type={'search'}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </label>
+            <DropdownMenu items={filterItems} placement={'bottomRight'}>
+              <ActionIcon
+                active={filter !== 'all' || facetsNarrowed}
+                className={stylex.props(styles.filterButton).className}
+                icon={ListFilter}
+                size={'small'}
+                title={t('acceptance.workspace.filters.title')}
+              />
+            </DropdownMenu>
+            <DropdownMenu items={overflowItems} placement={'bottomRight'}>
+              <ActionIcon
+                active={selecting}
+                className={stylex.props(styles.filterButton).className}
+                icon={MoreHorizontal}
+                size={'small'}
+                title={t('acceptance.workspace.actions.more')}
+              />
+            </DropdownMenu>
           </div>
+          {selecting && (
+            <div {...stylex.props(styles.selectionRow)}>
+              <Checkbox
+                checked={selectAllState === 'all'}
+                disabled={selectableItems.length === 0}
+                indeterminate={selectAllState === 'partial'}
+                onChange={() =>
+                  setSelected((previous) => nextAcceptanceSelectAll(previous, selectableItems))
+                }
+              >
+                {t('acceptance.workspace.batch.selectAll')}
+              </Checkbox>
+              <Flexbox flex={1} />
+              <Text fontSize={12} type={'secondary'}>
+                {t('acceptance.workspace.batch.selected', { count: selectedVisible.length })}
+              </Text>
+              <Button size={'small'} variant={'ghost'} onClick={leaveSelecting}>
+                {t('acceptance.workspace.batch.exit')}
+              </Button>
+            </div>
+          )}
+        </div>
 
-          <Flexbox flex={1} style={{ minHeight: 0, overflowX: 'hidden', overflowY: 'auto' }}>
-            {error ? (
-              // A failed fetch must read as an error with a retry — never as an
-              // empty "no acceptances" page.
-              <Center className={styles.emptyState} gap={12}>
-                <Empty
-                  description={t('workspace.loadError')}
-                  icon={TriangleAlert}
-                  title={t('workspace.loadErrorTitle')}
-                />
-                <button className={styles.retryBtn} type={'button'} onClick={() => void mutate()}>
-                  {t('workspace.retry')}
-                </button>
-              </Center>
-            ) : isLoading ? (
-              <SkeletonList rows={6} style={{ paddingBlock: 6, paddingInline: 8 }} />
-            ) : items.length === 0 ? (
-              emptyVariant === 'filtered' ? (
-                // A zero-result FILTER must read as "no match for this query",
-                // never as the first-run empty state.
-                <div className={styles.searchEmpty}>
-                  <span className={styles.searchEmptyMsg}>
-                    {trimmedQuery
-                      ? t('acceptance.workspace.filters.noSearchResults', { query: trimmedQuery })
+        <Flexbox flex={1} style={{ minHeight: 0, overflowX: 'hidden', overflowY: 'auto' }}>
+          {error ? (
+            // A failed fetch must read as an error with a retry — never as an
+            // empty "no acceptances" page.
+            <Center className={stylex.props(styles.emptyState).className} gap={12}>
+              <Empty
+                description={t('workspace.loadError')}
+                icon={TriangleAlert}
+                title={t('workspace.loadErrorTitle')}
+              />
+              <button
+                {...stylex.props(styles.retryBtn)}
+                type={'button'}
+                onClick={() => void mutate()}
+              >
+                {t('workspace.retry')}
+              </button>
+            </Center>
+          ) : isLoading ? (
+            <SkeletonList rows={6} style={{ paddingBlock: 6, paddingInline: 8 }} />
+          ) : items.length === 0 ? (
+            emptyVariant === 'filtered' ? (
+              // A zero-result FILTER must read as "no match for this query",
+              // never as the first-run empty state.
+              <div {...stylex.props(styles.searchEmpty)}>
+                <span {...stylex.props(styles.searchEmptyMsg)}>
+                  {trimmedQuery
+                    ? t('acceptance.workspace.filters.noSearchResults', { query: trimmedQuery })
+                    : facetsNarrowed
+                      ? t('acceptance.workspace.filters.empty.filtered')
                       : filter === 'all'
                         ? null
                         : t(EMPTY_FILTER_KEYS[filter])}
-                  </span>
-                  <button
-                    className={styles.retryBtn}
-                    type={'button'}
-                    onClick={() => {
-                      setQuery('');
-                      setStoredFilter('all');
-                    }}
-                  >
-                    {t('acceptance.workspace.filters.showAll')}
-                  </button>
-                </div>
-              ) : (
-                <Center className={styles.emptyState}>
-                  {/* The dashed circle is the acceptance "awaiting" glyph
+                </span>
+                <button
+                  {...stylex.props(styles.retryBtn)}
+                  type={'button'}
+                  onClick={() => {
+                    setQuery('');
+                    setStoredFilter('all');
+                    setStoredFacets(resetAcceptanceListFacets(facets, projectId));
+                  }}
+                >
+                  {t('acceptance.workspace.filters.showAll')}
+                </button>
+              </div>
+            ) : (
+              <Center className={stylex.props(styles.emptyState).className}>
+                {/* The dashed circle is the acceptance "awaiting" glyph
                       (AcceptanceStatusPill) — the domain's own mark, not the
                       generic inbox. */}
-                  <Empty
-                    description={t('acceptance.workspace.listEmpty')}
-                    icon={CircleDashed}
-                    title={t('acceptance.workspace.listEmptyTitle')}
+                <Empty
+                  description={t('acceptance.workspace.listEmpty')}
+                  icon={CircleDashed}
+                  title={t('acceptance.workspace.listEmptyTitle')}
+                />
+              </Center>
+            )
+          ) : (
+            <div {...sx(styles.list, selecting ? { userSelect: 'none' } : undefined)}>
+              {showGroups ? (
+                <Accordion
+                  gap={4}
+                  indicatorPlacement="inline"
+                  styles={{ trigger: { paddingBlock: 4, paddingInline: 8 } }}
+                  value={expandedAcceptanceGroupKeys(groups, collapsedGroups)}
+                  items={groups.map((group) => ({
+                    key: group.key,
+                    action:
+                      groupMode === 'project' && projectActionItems ? (
+                        <DropdownMenu
+                          items={projectActionItems(group.projectName ? group.key : undefined)}
+                          placement={'bottomRight'}
+                        >
+                          <ActionIcon
+                            icon={MoreHorizontal}
+                            size={'small'}
+                            title={t('acceptance.workspace.groups.actions')}
+                          />
+                        </DropdownMenu>
+                      ) : undefined,
+                    title: (
+                      <span {...stylex.props(styles.groupTitle)}>
+                        {/* The folder reads as "project"; a status or age
+                              bucket is not a folder and must not wear one. */}
+                        {groupMode === 'project' && <Icon icon={FolderClosed} />}
+                        <span>
+                          {group.name ??
+                            t(group.labelKey as 'acceptance.workspace.groups.ungrouped')}
+                        </span>
+                      </span>
+                    ),
+                    children: (
+                      <div {...stylex.props(styles.groupList)}>
+                        {group.items.map((item) => (
+                          <AcceptanceRow
+                            active={item.id === acceptanceId}
+                            item={item}
+                            key={item.id}
+                            showCreator={showRowCreator}
+                            showProject={showRowProject}
+                            onChanged={mutate}
+                            {...rowSelectionProps(item)}
+                          />
+                        ))}
+                      </div>
+                    ),
+                  }))}
+                  onValueChange={(keys) =>
+                    setCollapsedGroups((previous) =>
+                      nextCollapsedGroupKeys(previous, groups, keys.map(String)),
+                    )
+                  }
+                />
+              ) : (
+                items.map((item) => (
+                  <AcceptanceRow
+                    active={item.id === acceptanceId}
+                    item={item}
+                    key={item.id}
+                    showCreator={showRowCreator}
+                    showProject={showRowProject}
+                    onChanged={mutate}
+                    {...rowSelectionProps(item)}
                   />
-                </Center>
-              )
-            ) : (
-              <div className={styles.list}>
-                {showGroups ? (
-                  <Accordion
-                    expandedKeys={expandedAcceptanceGroupKeys(groups, collapsedGroups)}
-                    gap={4}
-                    onExpandedChange={(keys) =>
-                      setCollapsedGroups((previous) =>
-                        nextCollapsedGroupKeys(previous, groups, keys.map(String)),
-                      )
-                    }
-                  >
-                    {groups.map((group) => (
-                      <AccordionItem
-                        itemKey={group.key}
-                        key={group.key}
-                        paddingBlock={4}
-                        paddingInline={8}
-                        action={
-                          groupMode === 'project' && projectActionItems ? (
-                            <DropdownMenu
-                              items={projectActionItems(group.projectName ? group.key : undefined)}
-                              placement={'bottomRight'}
-                            >
-                              <ActionIcon
-                                icon={MoreHorizontal}
-                                size={'small'}
-                                title={t('acceptance.workspace.groups.actions')}
-                              />
-                            </DropdownMenu>
-                          ) : undefined
-                        }
-                        title={
-                          <span className={styles.groupTitle}>
-                            {/* The folder reads as "project"; a status or age
-                                bucket is not a folder and must not wear one. */}
-                            {groupMode === 'project' && <Icon icon={FolderClosed} size={14} />}
-                            <span>
-                              {group.name ??
-                                t(group.labelKey as 'acceptance.workspace.groups.ungrouped')}
-                            </span>
-                          </span>
-                        }
-                      >
-                        <div className={styles.groupList}>
-                          {group.items.map((item) => (
-                            <AcceptanceRow
-                              active={item.id === acceptanceId}
-                              item={item}
-                              key={item.id}
-                              showProject={showRowProject}
-                              onChanged={mutate}
-                              {...rowSelectionProps(item.id)}
-                            />
-                          ))}
-                        </div>
-                      </AccordionItem>
-                    ))}
-                  </Accordion>
-                ) : (
-                  items.map((item) => (
-                    <AcceptanceRow
-                      active={item.id === acceptanceId}
-                      item={item}
-                      key={item.id}
-                      showProject={showRowProject}
-                      onChanged={mutate}
-                      {...rowSelectionProps(item.id)}
-                    />
-                  ))
-                )}
-                {!searching && (
-                  <>
-                    <div ref={setSentinel} style={{ height: 1 }} />
-                    {isLoadingMore && (
-                      <SkeletonList rows={2} style={{ paddingBlock: 4, paddingInline: 0 }} />
-                    )}
-                  </>
-                )}
-              </div>
-            )}
-          </Flexbox>
-          {selecting && (
-            <AcceptanceBatchBar
-              acceptCount={acceptanceBatchTargets(items, selectedVisible, 'accept').length}
-              canRemoveProject={acceptanceProjectTargets(items, selectedVisible, null).length > 0}
-              closeCount={acceptanceBatchTargets(items, selectedVisible, 'close').length}
-              pending={batchPending || selectedVisible.length === 0}
-              onAccept={() => void sweepStatus('accept', 'accepted')}
-              onClose={() => void sweepStatus('close', 'closed')}
-              onDelete={deleteSelected}
-              onMoveToProject={(projectId) => void sweepProject(projectId)}
-            />
+                ))
+              )}
+              {!searching && (
+                <>
+                  <div ref={setSentinel} style={{ height: 1 }} />
+                  {isLoadingMore && (
+                    <SkeletonList rows={2} style={{ paddingBlock: 4, paddingInline: 0 }} />
+                  )}
+                  {Boolean(loadMoreError) && !isLoadingMore && (
+                    <Center paddingBlock={8}>
+                      <button {...stylex.props(styles.retryBtn)} type={'button'} onClick={loadMore}>
+                        {t('workspace.retry')}
+                      </button>
+                    </Center>
+                  )}
+                </>
+              )}
+            </div>
           )}
+        </Flexbox>
+        {selecting && (
+          <AcceptanceBatchBar
+            acceptCount={acceptanceBatchTargets(items, selectedVisible, 'accept').length}
+            canRemoveProject={acceptanceProjectTargets(items, selectedVisible, null).length > 0}
+            closeCount={acceptanceBatchTargets(items, selectedVisible, 'close').length}
+            pending={batchPending || selectedVisible.length === 0}
+            onAccept={() => void sweepStatus('accept', 'accepted')}
+            onClose={() => void sweepStatus('close', 'closed')}
+            onDelete={deleteSelected}
+            onMoveToProject={(projectId) => void sweepProject(projectId)}
+          />
+        )}
+      </>
+    );
+
+    if (hosted)
+      return (
+        <Flexbox height={'100%'} style={{ overflow: 'hidden' }} width={'100%'}>
+          {body}
+        </Flexbox>
+      );
+
+    return (
+      <DraggablePanel
+        className={stylex.props(styles.panel).className}
+        defaultSize={{ width: panelWidth }}
+        expand={expand}
+        maxWidth={PANEL_MAX}
+        minWidth={PANEL_MIN}
+        mode={isNarrow ? 'float' : 'fixed'}
+        placement={'left'}
+        size={{ height: '100%', width: panelWidth }}
+        onExpandChange={setExpand}
+        onSizeChange={handleSizeChange}
+      >
+        <DraggablePanelContainer style={{ flex: 'none', height: '100%', minWidth: PANEL_MIN }}>
+          {body}
         </DraggablePanelContainer>
       </DraggablePanel>
     );

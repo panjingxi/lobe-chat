@@ -23,7 +23,7 @@ CommandMenu/
 ├── index.tsx                    # Main component & orchestration
 ├── useCommandMenu.ts            # Core hook with business logic
 ├── types.ts                     # TypeScript type definitions
-├── styles.ts                    # antd-style CSS-in-JS styles
+├── styles.ts                    # createStaticStyles styles
 │
 ├── components/
 │   ├── CommandInput.tsx         # Search input with context/back navigation
@@ -312,7 +312,7 @@ if (isLoading) {
 
 ## Styling
 
-Uses `antd-style` for theme-aware CSS-in-JS:
+Uses `@lobehub/ui` `createStaticStyles` + `cssVar` for theme-aware styles:
 
 **Key Patterns**:
 
@@ -398,7 +398,6 @@ const { t } = useTranslation('common');
 **Translation Keys** (in `src/locales/default/common.ts`):
 
 - `cmdk.searchPlaceholder`
-- `cmdk.aiModePlaceholder`
 - `cmdk.noResults`
 - `cmdk.newAgent`
 - `cmdk.settings`
@@ -656,7 +655,6 @@ Potential areas for enhancement:
 - `react-router-dom` - Navigation
 - `zustand` - Global state
 - `swr` - Data fetching
-- `antd-style` - Styling
 - `lucide-react` - Icons
 
 **Related Documentation**:

@@ -1,7 +1,21 @@
+import { RequestTrigger } from '@lobechat/types';
 import type * as ModelBankModule from 'model-bank';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AiAgentService } from '../index';
+
+const fees = vi.hoisted(() => ({
+  holdAgentRunFee: vi.fn(),
+  rebindAgentRunFee: vi.fn(),
+  releaseAgentRunFee: vi.fn(),
+}));
+const slots = vi.hoisted(() => ({
+  acquireAgentRunSlot: vi.fn(async () => ({ acquired: true })),
+  rebindAgentRunSlot: vi.fn(),
+  releaseAgentRunSlot: vi.fn(),
+}));
+vi.mock('@/business/server/agent-run/runFee', () => fees);
+vi.mock('@/server/services/agentRuntime/runSlots', () => slots);
 
 const { mockCreateOperation, mockGetAgentConfig, mockGetUserSettings, mockMessageCreate } =
   vi.hoisted(() => ({
@@ -18,49 +32,61 @@ vi.mock('@/libs/trusted-client', () => ({
 }));
 
 vi.mock('@/database/models/message', () => ({
-  MessageModel: vi.fn().mockImplementation(() => ({
-    create: mockMessageCreate,
-    getLatestNonToolMessageId: vi.fn().mockResolvedValue(undefined),
-    getLatestSpineMessageId: vi.fn().mockResolvedValue(undefined),
-    query: vi.fn().mockResolvedValue([]),
-    update: vi.fn().mockResolvedValue({}),
-  })),
+  MessageModel: vi.fn().mockImplementation(function () {
+    return {
+      create: mockMessageCreate,
+      getLatestNonToolMessageId: vi.fn().mockResolvedValue(undefined),
+      getLatestSpineMessageId: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue([]),
+      update: vi.fn().mockResolvedValue({}),
+    };
+  }),
 }));
 
 vi.mock('@/database/models/agent', () => ({
-  AgentModel: vi.fn().mockImplementation(() => ({
-    getAgentConfig: vi.fn(),
-    queryAgents: vi.fn().mockResolvedValue([]),
-  })),
+  AgentModel: vi.fn().mockImplementation(function () {
+    return {
+      getAgentConfig: vi.fn(),
+      queryAgents: vi.fn().mockResolvedValue([]),
+    };
+  }),
 }));
 
 vi.mock('@/server/services/agent', () => ({
-  AgentService: vi.fn().mockImplementation(() => ({
-    getAgentConfig: mockGetAgentConfig,
-  })),
+  AgentService: vi.fn().mockImplementation(function () {
+    return {
+      getAgentConfig: mockGetAgentConfig,
+    };
+  }),
 }));
 
 vi.mock('@/database/models/plugin', () => ({
-  PluginModel: vi.fn().mockImplementation(() => ({
-    query: vi.fn().mockResolvedValue([]),
-  })),
+  PluginModel: vi.fn().mockImplementation(function () {
+    return {
+      query: vi.fn().mockResolvedValue([]),
+    };
+  }),
 }));
 
 vi.mock('@/database/models/topic', () => ({
-  TopicModel: vi.fn().mockImplementation(() => ({
-    releaseTaskCallbackReservation: vi.fn().mockResolvedValue(undefined),
-    tryReserveTaskCallback: vi.fn().mockResolvedValue(true),
-    create: vi.fn().mockResolvedValue({ id: 'topic-1' }),
-    findById: vi.fn().mockResolvedValue(null),
-  })),
+  TopicModel: vi.fn().mockImplementation(function () {
+    return {
+      releaseTaskCallbackReservation: vi.fn().mockResolvedValue(undefined),
+      tryReserveTaskCallback: vi.fn().mockResolvedValue(true),
+      create: vi.fn().mockResolvedValue({ id: 'topic-1' }),
+      findById: vi.fn().mockResolvedValue(null),
+    };
+  }),
 }));
 
 vi.mock('@/database/models/thread', () => ({
-  ThreadModel: vi.fn().mockImplementation(() => ({
-    create: vi.fn(),
-    findById: vi.fn(),
-    update: vi.fn(),
-  })),
+  ThreadModel: vi.fn().mockImplementation(function () {
+    return {
+      create: vi.fn(),
+      findById: vi.fn(),
+      update: vi.fn(),
+    };
+  }),
 }));
 
 // `UserModel` here is what actually resolves `userTimezone`. Constructed with
@@ -68,34 +94,44 @@ vi.mock('@/database/models/thread', () => ({
 // creator's settings" from "read the visitor's settings" purely by which id
 // the call site passed in.
 vi.mock('@/database/models/user', () => ({
-  UserModel: vi.fn().mockImplementation((_db: unknown, userId: string) => ({
-    getUserPreference: vi.fn().mockResolvedValue({}),
-    getUserSettings: () => mockGetUserSettings(userId),
-  })),
+  UserModel: vi.fn().mockImplementation(function (_db: unknown, userId: string) {
+    return {
+      getUserPreference: vi.fn().mockResolvedValue({}),
+      getUserSettings: () => mockGetUserSettings(userId),
+    };
+  }),
 }));
 
 vi.mock('@/server/services/agentRuntime', () => ({
-  AgentRuntimeService: vi.fn().mockImplementation(() => ({
-    createOperation: mockCreateOperation,
-  })),
+  AgentRuntimeService: vi.fn().mockImplementation(function () {
+    return {
+      createOperation: mockCreateOperation,
+    };
+  }),
 }));
 
 vi.mock('@/server/services/market', () => ({
-  MarketService: vi.fn().mockImplementation(() => ({
-    getLobehubSkillManifests: vi.fn().mockResolvedValue([]),
-  })),
+  MarketService: vi.fn().mockImplementation(function () {
+    return {
+      getLobehubSkillManifests: vi.fn().mockResolvedValue([]),
+    };
+  }),
 }));
 
 vi.mock('@/server/services/composio', () => ({
-  ComposioService: vi.fn().mockImplementation(() => ({
-    getComposioManifests: vi.fn().mockResolvedValue([]),
-  })),
+  ComposioService: vi.fn().mockImplementation(function () {
+    return {
+      getComposioManifests: vi.fn().mockResolvedValue([]),
+    };
+  }),
 }));
 
 vi.mock('@/server/services/file', () => ({
-  FileService: vi.fn().mockImplementation(() => ({
-    uploadFromUrl: vi.fn(),
-  })),
+  FileService: vi.fn().mockImplementation(function () {
+    return {
+      uploadFromUrl: vi.fn(),
+    };
+  }),
 }));
 
 vi.mock('@/server/modules/Mecha', () => ({
@@ -119,7 +155,11 @@ vi.mock('@/server/modules/ModelRuntime', () => ({
 
 // The share path's atomic cap reservations open real DB transactions — stub
 // them so the forced-headless test below can drive execAgent with a bare mock db.
-vi.mock('../shareVisitorAbuseGuards', () => ({
+vi.mock('@/business/server/agent-share/gate', () =>
+  import('@/server/services/aiAgent/shareGate/testSlots').then((m) => m.shareGateSlot()),
+);
+vi.mock('@/business/server/agent-share/runtime', () => ({
+  resolveShareAutoAgentGrants: vi.fn(async (gate) => gate),
   reserveShareVisitorTopic: vi.fn().mockResolvedValue({ id: 'topic-1' }),
   reserveShareVisitorTurn: vi.fn().mockResolvedValue({ id: 'msg-1' }),
 }));
@@ -138,11 +178,26 @@ vi.mock('model-bank', async (importOriginal) => {
   };
 });
 
-describe('AiAgentService.execAgent - share-visitor timezone resolution', () => {
+describe('AiAgentService.execAgent - share-visitor identity', () => {
   let service: AiAgentService;
   const mockDb = {} as any;
   const creatorId = 'creator-1';
   const visitorId = 'visitor-1';
+  const shareGate = {
+    agentId: 'agent-1',
+    canUseDevice: false,
+    shareConfig: { toolGrants: [] },
+    shareId: 'share-1',
+    visitorUserId: visitorId,
+  };
+  const startVisitorRun = (workspaceId: string | null) =>
+    service.execAgent({
+      agentId: 'agent-1',
+      prompt: 'Hello',
+      runSlotHolderId: 'channel:job-1',
+      shareGate: { ...shareGate, visitorScope: { provider: 'visitor-provider', workspaceId } },
+      trigger: RequestTrigger.AgentShare,
+    });
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -161,11 +216,11 @@ describe('AiAgentService.execAgent - share-visitor timezone resolution', () => {
       provider: 'openai',
       systemRole: '',
     });
-    mockGetUserSettings.mockImplementation((userId: string) =>
-      Promise.resolve({
+    mockGetUserSettings.mockImplementation(function (userId: string) {
+      return Promise.resolve({
         general: { timezone: userId === creatorId ? 'America/Los_Angeles' : 'Asia/Tokyo' },
-      }),
-    );
+      });
+    });
     service = new AiAgentService(mockDb, creatorId);
   });
 
@@ -186,16 +241,84 @@ describe('AiAgentService.execAgent - share-visitor timezone resolution', () => {
     await service.execAgent({
       agentId: 'agent-1',
       prompt: 'Hello',
-      shareGate: {
-        agentId: 'agent-1',
-        shareConfig: { toolGrants: [] },
-        shareId: 'share-1',
-        visitorUserId: visitorId,
-      },
+      shareGate,
     });
 
     expect(mockCreateOperation).toHaveBeenCalledTimes(1);
     const callArgs = mockCreateOperation.mock.calls[0][0];
     expect(callArgs.userTimezone).toBe('Asia/Tokyo');
+    expect(slots.acquireAgentRunSlot).not.toHaveBeenCalled();
+    expect(fees.holdAgentRunFee).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentShare: { agentId: 'agent-1', shareId: 'share-1', visitorUserId: visitorId },
+        userId: creatorId,
+      }),
+    );
+  });
+
+  it('returns the original Channel lease when the visitor cannot afford the fee', async () => {
+    fees.holdAgentRunFee.mockRejectedValueOnce(new Error('insufficient'));
+    await expect(startVisitorRun(null)).rejects.toThrow('insufficient');
+    expect(mockCreateOperation).not.toHaveBeenCalled();
+    expect(slots.releaseAgentRunSlot).toHaveBeenCalledExactlyOnceWith(
+      { userId: visitorId, workspaceId: null },
+      'channel:job-1',
+    );
+    expect(fees.releaseAgentRunFee).not.toHaveBeenCalled();
+  });
+
+  it('holds and rolls back a personal visitor fee and slot without changing the executor', async () => {
+    mockCreateOperation.mockRejectedValueOnce(new Error('dispatch failed'));
+    await expect(startVisitorRun(null)).resolves.toMatchObject({
+      error: 'dispatch failed',
+      success: false,
+    });
+
+    const owner = { userId: visitorId, workspaceId: null };
+    expect(slots.acquireAgentRunSlot).toHaveBeenCalledWith({
+      enforce: true,
+      holderId: 'channel:job-1',
+      owner,
+    });
+    const [{ operationId, userId }] = mockCreateOperation.mock.calls[0];
+    expect(userId).toBe(creatorId);
+    expect(slots.rebindAgentRunSlot).toHaveBeenCalledWith(owner, 'channel:job-1', operationId);
+    expect(slots.releaseAgentRunSlot).toHaveBeenCalledWith(owner, operationId);
+    const [{ holderId }] = fees.holdAgentRunFee.mock.calls[0];
+    expect(fees.holdAgentRunFee).toHaveBeenCalledWith({
+      holderId,
+      model: 'gpt-4',
+      provider: 'visitor-provider',
+      userId: visitorId,
+      visitorShare: {
+        agentId: 'agent-1',
+        shareId: 'share-1',
+        visitorUserId: visitorId,
+        workspaceId: null,
+      },
+    });
+    expect(fees.rebindAgentRunFee).toHaveBeenCalledWith(visitorId, holderId, operationId);
+    expect(fees.releaseAgentRunFee).toHaveBeenCalledWith(visitorId, operationId);
+  });
+
+  it('uses the conversation Workspace slot and no personal fee for a member', async () => {
+    await startVisitorRun('visitor-workspace');
+    const owner = { userId: visitorId, workspaceId: 'visitor-workspace' };
+    expect(slots.acquireAgentRunSlot).toHaveBeenCalledWith({
+      enforce: true,
+      holderId: 'channel:job-1',
+      owner,
+    });
+    expect(mockCreateOperation.mock.calls[0][0].agentShareVisitor).toMatchObject({
+      visitorScope: { provider: 'visitor-provider', workspaceId: 'visitor-workspace' },
+      visitorUserId: visitorId,
+    });
+    expect(slots.rebindAgentRunSlot).toHaveBeenCalledWith(
+      owner,
+      'channel:job-1',
+      expect.any(String),
+    );
+    expect(slots.releaseAgentRunSlot).not.toHaveBeenCalled();
+    expect(fees.holdAgentRunFee).not.toHaveBeenCalled();
   });
 });

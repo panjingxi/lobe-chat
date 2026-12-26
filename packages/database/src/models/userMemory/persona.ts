@@ -1,20 +1,28 @@
+import { USER_MEMORY_PERSONA_FILE_TYPE } from '@lobechat/const';
+import type {
+  UserPersonaDocument,
+  UserPersonaDocumentHistory,
+  UserPersonaDocumentHistoryInsert,
+  UserPersonaDocumentInsert,
+} from '@lobechat/types';
 import { isPlainRecord } from '@lobechat/utils/object';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, isNull } from 'drizzle-orm';
 import isEqual from 'fast-deep-equal';
 
-import type {
-  NewUserPersonaDocument,
-  NewUserPersonaDocumentHistoriesItem,
-  UserPersonaDocument,
-  UserPersonaDocumentHistoriesItem,
+import {
+  documentHistories,
+  documents,
+  userPersonaDocumentHistories,
+  userPersonaDocuments,
+  users,
 } from '../../schemas';
-import { userPersonaDocumentHistories, userPersonaDocuments, users } from '../../schemas';
 import type { LobeChatDatabase, Transaction } from '../../type';
 
 export interface UpsertUserPersonaParams {
   capturedAt?: Date;
   diffPersona?: string | null;
   diffTagline?: string | null;
+  documentId?: string | null;
   editedBy?: 'user' | 'agent' | 'agent_tool';
   memoryIds?: string[] | null;
   metadata?: Record<string, unknown> | null;
@@ -22,6 +30,12 @@ export interface UpsertUserPersonaParams {
   persona: string;
   profile?: string | null;
   reasoning?: string | null;
+  /**
+   * Whether to write a legacy `user_memory_persona_document_histories` row.
+   * Document-backed persona writes store versions in `document_histories` and
+   * pass `false` so revision snapshots are not duplicated across two tables.
+   */
+  recordLegacyHistory?: boolean;
   snapshot?: string | null;
   sourceIds?: string[] | null;
   tagline?: string | null;
@@ -40,6 +54,27 @@ export class UserPersonaVersionSnapshotMissingError extends Error {
     this.name = 'UserPersonaVersionSnapshotMissingError';
   }
 }
+
+const extractPlainTextFromEditorData = (editorData: unknown): string => {
+  if (!isPlainRecord(editorData) || !isPlainRecord(editorData.root)) return '';
+  const root = editorData.root;
+  if (!Array.isArray(root.children)) return '';
+
+  const collectInline = (node: Record<string, unknown>): string => {
+    if (typeof node.text === 'string') return node.text;
+    if (typeof node.code === 'string') return node.code;
+    if (!Array.isArray(node.children)) return '';
+    return node.children
+      .map((child) => (isPlainRecord(child) ? collectInline(child) : ''))
+      .join('');
+  };
+
+  return root.children
+    .filter((child): child is Record<string, unknown> => isPlainRecord(child))
+    .map((child) => collectInline(child))
+    .join('\n')
+    .trim();
+};
 
 export const lockUserPersonaOwner = async (tx: Transaction, userId: string): Promise<void> => {
   const [owner] = await tx
@@ -68,7 +103,10 @@ export const upsertUserPersonaInTransaction = async (
   tx: Transaction,
   userId: string,
   params: UpsertUserPersonaParams,
-): Promise<{ diff?: UserPersonaDocumentHistoriesItem; document: UserPersonaDocument }> => {
+): Promise<{
+  diff?: UserPersonaDocumentHistory;
+  document: UserPersonaDocument;
+}> => {
   await lockUserPersonaOwner(tx, userId);
 
   const nextProfile = params.profile ?? 'default';
@@ -80,11 +118,13 @@ export const upsertUserPersonaInTransaction = async (
     !params.metadataPatch || Object.keys(params.metadataPatch).length === 0
       ? metadataBase
       : { ...(isPlainRecord(metadataBase) ? metadataBase : {}), ...params.metadataPatch };
+  const nextDocumentId = params.documentId === undefined ? existing?.documentId : params.documentId;
   const nextSourceIds = params.sourceIds ?? existing?.sourceIds ?? undefined;
   const nextTagline = params.tagline === undefined ? existing?.tagline : params.tagline;
 
-  const baseDocument: Omit<NewUserPersonaDocument, 'id' | 'userId'> = {
+  const baseDocument: Omit<UserPersonaDocumentInsert, 'id' | 'userId'> = {
     capturedAt: params.capturedAt,
+    documentId: nextDocumentId,
     memoryIds: nextMemoryIds,
     metadata: nextMetadata,
     persona: params.persona,
@@ -100,6 +140,7 @@ export const upsertUserPersonaInTransaction = async (
     const hasDocumentChanges =
       existing.persona !== params.persona ||
       existing.tagline !== (nextTagline ?? null) ||
+      existing.documentId !== (nextDocumentId ?? null) ||
       !isEqual(existing.memoryIds, nextMemoryIds ?? null) ||
       !isEqual(existing.sourceIds, nextSourceIds ?? null) ||
       !isEqual(existing.metadata, nextMetadata ?? null);
@@ -114,6 +155,7 @@ export const upsertUserPersonaInTransaction = async (
         accessedAt: userPersonaDocuments.accessedAt,
         capturedAt: userPersonaDocuments.capturedAt,
         createdAt: userPersonaDocuments.createdAt,
+        documentId: userPersonaDocuments.documentId,
         id: userPersonaDocuments.id,
         updatedAt: userPersonaDocuments.updatedAt,
         version: userPersonaDocuments.version,
@@ -124,6 +166,7 @@ export const upsertUserPersonaInTransaction = async (
       accessedAt: updated.accessedAt,
       capturedAt: updated.capturedAt,
       createdAt: updated.createdAt,
+      documentId: updated.documentId,
       id: updated.id,
       memoryIds: nextMemoryIds ?? null,
       metadata: nextMetadata ?? null,
@@ -141,14 +184,15 @@ export const upsertUserPersonaInTransaction = async (
       .returning();
   }
 
-  let diff: UserPersonaDocumentHistoriesItem | undefined;
+  let diff: UserPersonaDocumentHistory | undefined;
   const hasDiff =
-    params.diffPersona ||
-    params.diffTagline ||
-    params.snapshot != null ||
-    params.reasoning ||
-    (params.memoryIds && params.memoryIds.length > 0) ||
-    (params.sourceIds && params.sourceIds.length > 0);
+    params.recordLegacyHistory !== false &&
+    (params.diffPersona ||
+      params.diffTagline ||
+      params.snapshot != null ||
+      params.reasoning ||
+      (params.memoryIds && params.memoryIds.length > 0) ||
+      (params.sourceIds && params.sourceIds.length > 0));
 
   if (hasDiff) {
     [diff] = await tx
@@ -210,33 +254,44 @@ export class UserPersonaModel {
     });
   };
 
-  listVersions = async (limit = 50) => {
-    return this.db
+  listVersions = async (limit = 50, profile = 'default') => {
+    const latest = await this.getLatestPersonaDocument(profile);
+    if (!latest?.documentId) return [];
+
+    const historyRows = await this.db
       .select({
-        createdAt: userPersonaDocumentHistories.createdAt,
-        id: userPersonaDocumentHistories.id,
-        nextVersion: userPersonaDocumentHistories.nextVersion,
-        previousVersion: userPersonaDocumentHistories.previousVersion,
-        snapshotPersona: userPersonaDocumentHistories.snapshotPersona,
-        snapshotTagline: userPersonaDocumentHistories.snapshotTagline,
+        editorData: documentHistories.editorData,
+        id: documentHistories.id,
+        saveSource: documentHistories.saveSource,
+        savedAt: documentHistories.savedAt,
       })
-      .from(userPersonaDocumentHistories)
+      .from(documentHistories)
       .where(
         and(
-          eq(userPersonaDocumentHistories.userId, this.userId),
-          eq(userPersonaDocumentHistories.profile, 'default'),
+          eq(documentHistories.documentId, latest.documentId),
+          eq(documentHistories.userId, this.userId),
+          isNull(documentHistories.workspaceId),
         ),
       )
-      .orderBy(
-        desc(userPersonaDocumentHistories.createdAt),
-        desc(userPersonaDocumentHistories.nextVersion),
-      )
+      .orderBy(desc(documentHistories.savedAt), desc(documentHistories.id))
       .limit(limit);
+
+    return historyRows.map((row) => ({
+      createdAt: row.savedAt,
+      id: row.id,
+      nextVersion: null,
+      previousVersion: null,
+      saveSource: row.saveSource,
+      snapshotPersona: extractPlainTextFromEditorData(row.editorData),
+      snapshotTagline: latest.tagline ?? null,
+    }));
   };
 
   appendDiff = async (
-    params: Omit<NewUserPersonaDocumentHistoriesItem, 'id' | 'userId'> & { personaId: string },
-  ): Promise<UserPersonaDocumentHistoriesItem> => {
+    params: Omit<UserPersonaDocumentHistoryInsert, 'id' | 'userId'> & {
+      personaId: string;
+    },
+  ): Promise<UserPersonaDocumentHistory> => {
     const [result] = await this.db
       .insert(userPersonaDocumentHistories)
       .values({ ...params, userId: this.userId })
@@ -246,22 +301,40 @@ export class UserPersonaModel {
   };
 
   deletePersona = async (profile = 'default'): Promise<void> => {
-    const existing = await this.getLatestPersonaDocument(profile);
-    if (!existing) return;
+    await this.db.transaction(async (tx) => {
+      const existing = await getUserPersonaForUpdateInTransaction(tx, this.userId, profile);
+      if (!existing) return;
 
-    await this.db
-      .delete(userPersonaDocuments)
-      .where(
-        and(
-          eq(userPersonaDocuments.userId, this.userId),
-          eq(userPersonaDocuments.profile, profile),
-        ),
-      );
+      await tx
+        .delete(userPersonaDocuments)
+        .where(
+          and(
+            eq(userPersonaDocuments.userId, this.userId),
+            eq(userPersonaDocuments.profile, profile),
+          ),
+        );
+
+      if (existing.documentId) {
+        await tx
+          .delete(documents)
+          .where(
+            and(
+              eq(documents.id, existing.documentId),
+              eq(documents.userId, this.userId),
+              isNull(documents.workspaceId),
+              eq(documents.fileType, USER_MEMORY_PERSONA_FILE_TYPE),
+            ),
+          );
+      }
+    });
   };
 
   upsertPersona = async (
     params: UpsertUserPersonaParams,
-  ): Promise<{ diff?: UserPersonaDocumentHistoriesItem; document: UserPersonaDocument }> => {
+  ): Promise<{
+    diff?: UserPersonaDocumentHistory;
+    document: UserPersonaDocument;
+  }> => {
     return this.db.transaction((tx) => upsertUserPersonaInTransaction(tx, this.userId, params));
   };
 

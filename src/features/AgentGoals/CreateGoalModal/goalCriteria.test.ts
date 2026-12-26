@@ -2,7 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { verifyService } from '@/services/verify';
 
-import { createFallbackGoalCriterion, generateGoalCriteria } from './goalCriteria';
+import {
+  createFallbackGoalCriterion,
+  generateGoalCriteria,
+  isNotOnboardedError,
+} from './goalCriteria';
 
 describe('generateGoalCriteria', () => {
   beforeEach(() => {
@@ -65,7 +69,7 @@ describe('generateGoalCriteria', () => {
     ).rejects.toThrow('No goal plan was generated.');
   });
 
-  it('keeps the exact user goal when the generated instruction omits it', async () => {
+  it('replaces the original input with the generated review instruction', async () => {
     vi.spyOn(verifyService, 'generateGoalPlan').mockResolvedValue({
       criteria: [{ title: 'Training loop works' }],
       instruction: 'Implement a reproducible self-improvement training loop.',
@@ -76,9 +80,7 @@ describe('generateGoalCriteria', () => {
 
     const result = await generateGoalCriteria({ goal });
 
-    expect(result.instruction).toBe(
-      `${goal}\n\nImplement a reproducible self-improvement training loop.`,
-    );
+    expect(result.instruction).toBe('Implement a reproducible self-improvement training loop.');
   });
 
   it('uses the original goal as a reviewable criterion when AI generation fails', () => {
@@ -88,5 +90,35 @@ describe('generateGoalCriteria', () => {
       title: 'Ship the project',
       verifierType: 'agent',
     });
+  });
+});
+
+describe('isNotOnboardedError', () => {
+  it('recognizes the official provider block for a user who has not finished onboarding', () => {
+    // The shape `verify.generateGoalPlan` answers with: a 403 whose errorData is the runtime payload.
+    const error = {
+      data: {
+        code: 'FORBIDDEN',
+        errorData: {
+          _responseBody: { provider: 'lobehub', reason: 'not_onboarded' },
+          errorType: 403,
+          message: 'Request blocked.',
+        },
+        httpStatus: 403,
+      },
+      message: 'Request blocked.',
+    };
+
+    expect(isNotOnboardedError(error)).toBe(true);
+  });
+
+  it('leaves other blocks and failures to the generic hint', () => {
+    expect(
+      isNotOnboardedError({
+        data: { errorData: { _responseBody: { provider: 'lobehub' }, errorType: 403 } },
+      }),
+    ).toBe(false);
+    expect(isNotOnboardedError(new Error('No goal plan was generated.'))).toBe(false);
+    expect(isNotOnboardedError(undefined)).toBe(false);
   });
 });

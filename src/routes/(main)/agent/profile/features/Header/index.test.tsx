@@ -7,6 +7,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Header from './index';
 
 const mocks = vi.hoisted(() => ({
+  copyToClipboard: vi.fn(),
+  marketSubmission: { isSubmitting: false, isUnderReview: false, open: vi.fn(), revision: 0 },
+  /** The options the header last passed to the submission hook. */
+  marketSubmissionOptions: undefined as { getPrompt: () => unknown } | undefined,
   agentState: {
     activeAgentId: 'agent-1',
     authorId: undefined as string | undefined,
@@ -36,8 +40,11 @@ const mocks = vi.hoisted(() => ({
     removeAgent: vi.fn(),
   },
   hasActiveWorkspace: true,
-  /** What the share-entry hook's live-share lookup resolves to. */
-  shareStatus: null as { visibility: 'link' | 'private' } | null,
+  /**
+   * What the Agent Share business slot reports. The rules behind it live with
+   * the deployment that offers sharing; this file only renders the outcome.
+   */
+  shareSupport: { supported: false, visible: false as boolean | undefined },
   serverConfigState: {
     featureFlags: { enableAgentShare: undefined as boolean | undefined },
     // Business features on by default in these tests — the Cloud-only
@@ -57,14 +64,8 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-// `useAgentShareSupported` looks the live share up (via SWR) only for an
-// account that may not publish; resolve it synchronously here.
-vi.mock('swr', () => ({
-  default: (key: unknown, fetcher: () => unknown) => ({ data: key ? fetcher() : undefined }),
-}));
-
-vi.mock('@/services/agentShare', () => ({
-  agentShareService: { getShareStatus: () => mocks.shareStatus },
+vi.mock('@/business/client/useAgentShareSupported', () => ({
+  useAgentShareSupported: () => mocks.shareSupport,
 }));
 
 vi.mock('@lobechat/const', async (importOriginal) => ({
@@ -100,6 +101,7 @@ const getLatestExportedBlob = () => vi.mocked(URL.createObjectURL).mock.calls.at
 
 vi.mock('@lobehub/ui', async (importOriginal) => ({
   ...(await importOriginal<object>()),
+  copyToClipboard: mocks.copyToClipboard,
   DropdownMenu: ({
     children,
     items = [],
@@ -151,20 +153,19 @@ vi.mock('react-router', () => ({
   useNavigate: () => mocks.navigate,
 }));
 
-vi.mock('@/components/AntdStaticMethods', () => ({
-  message: {
-    error: vi.fn(),
-    success: vi.fn(),
-    warning: vi.fn(),
-  },
-}));
-
 vi.mock('@/const/layoutTokens', () => ({
   DESKTOP_HEADER_ICON_SMALL_SIZE: 24,
 }));
 
 vi.mock('@/features/AgentBreadcrumb', () => ({
   default: () => null,
+}));
+
+vi.mock('@/features/AgentMarketSubmission/useAgentMarketSubmission', () => ({
+  useAgentMarketSubmission: (options: { getPrompt: () => unknown }) => {
+    mocks.marketSubmissionOptions = options;
+    return mocks.marketSubmission;
+  },
 }));
 
 vi.mock('@/business/client/hooks/useHasActiveWorkspace', () => ({
@@ -275,100 +276,145 @@ vi.mock('./AgentForkTag', () => ({
 }));
 
 vi.mock('./AgentStatusTag', () => ({
-  default: () => null,
+  default: () => <span>Unpublished</span>,
 }));
 
-vi.mock('./AgentVersionReviewTag', () => ({
-  default: () => null,
+vi.mock('@/services/marketApi', () => ({
+  marketApiService: { getAgentDetail: vi.fn().mockResolvedValue({ status: 'unpublished' }) },
 }));
 
 describe('Agent profile Header', () => {
   beforeEach(() => {
+    mocks.marketSubmission.isUnderReview = false;
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:agent-profile');
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
     mocks.agentState.isCurrentAgentHeterogeneous = false;
+    mocks.agentState.isBuiltinAgent = false;
     mocks.agentState.isInbox = false;
     mocks.agentState.systemRole = 'You are helpful.';
     mocks.agentState.visibility = 'public';
     mocks.globalState.showAgentBuilderPanel = false;
     mocks.profileState.editor = undefined;
+    mocks.profileState.lockState.pending = false;
+    mocks.profileState.lockState.lockedByOther = false;
     mocks.permission.allowed = true;
     mocks.resourceAccess.canEditResource = true;
     mocks.resourceAccess.canManageResource = true;
     mocks.hasActiveWorkspace = true;
+    mocks.shareSupport = { supported: false, visible: false };
     mocks.serverConfigState.featureFlags.enableAgentShare = undefined;
     mocks.serverConfigState.serverConfig.enableBusinessFeatures = true;
+    vi.stubGlobal('__MOBILE__', false);
+  });
+
+  describe('Market review entry', () => {
+    it('replaces the unpublished status with under review after submission', () => {
+      const { rerender } = render(<Header />);
+      expect(screen.getByText('Unpublished')).toBeVisible();
+      expect(screen.queryByText('Under Review')).toBeNull();
+
+      mocks.marketSubmission.isUnderReview = true;
+      rerender(<Header key="submitted" />);
+
+      expect(screen.getByText('Under Review')).toBeVisible();
+      expect(screen.queryByText('Unpublished')).toBeNull();
+    });
+
+    it('keeps publishing inside the collapsed actions menu, not directly in the header', () => {
+      render(<Header />);
+
+      const entry = screen.getByRole('button', { name: 'marketSubmission.entry' });
+      expect(screen.getByTestId('agent-profile-menu')).toContainElement(entry);
+      expect(entry).toBeVisible();
+    });
+
+    it('submits the prompt from the mounted Instruction editor', () => {
+      const editorData = { root: { children: [] } };
+      mocks.profileState.editor = {
+        getDocument: vi.fn((format: string) => (format === 'json' ? editorData : 'Edited prompt')),
+      } as any;
+      render(<Header />);
+
+      expect(mocks.marketSubmissionOptions!.getPrompt()).toEqual({
+        editorData,
+        systemRole: 'Edited prompt',
+      });
+    });
+
+    // The profile store creates the editor up front, but its data sources exist
+    // only while the Instruction page mounts it — elsewhere the kernel throws.
+    it('submits the saved prompt when the Instruction editor is not mounted', () => {
+      mocks.profileState.editor = {
+        getDocument: vi.fn((format: string) => {
+          throw new Error(`DataSource for type "${format}" is not registered.`);
+        }),
+      };
+      render(<Header />);
+
+      expect(mocks.marketSubmissionOptions!.getPrompt()).toEqual({
+        editorData: undefined,
+        systemRole: 'You are helpful.',
+      });
+    });
+
+    it('offers submission independently of the share rollout flag', () => {
+      mocks.serverConfigState.featureFlags.enableAgentShare = false;
+      render(<Header />);
+      expect(screen.getByText('marketSubmission.entry')).toBeEnabled();
+    });
+
+    it.each(['builtin', 'heterogeneous'] as const)('hides submission for %s agents', (kind) => {
+      mocks.agentState.isBuiltinAgent = kind === 'builtin';
+      mocks.agentState.isCurrentAgentHeterogeneous = kind === 'heterogeneous';
+      render(<Header />);
+      expect(screen.queryByText('marketSubmission.entry')).toBeNull();
+    });
+
+    it.each(['role', 'resource', 'lock'] as const)(
+      'disables submission when blocked by %s',
+      (kind) => {
+        mocks.permission.allowed = kind !== 'role';
+        mocks.resourceAccess.canManageResource = kind !== 'resource';
+        mocks.profileState.lockState.lockedByOther = kind === 'lock';
+        render(<Header />);
+        expect(screen.getByText('marketSubmission.entry')).toBeDisabled();
+      },
+    );
   });
 
   describe('share entry', () => {
-    // Agent sharing is personal-only, so the entry needs a personal agent;
-    // the rollout flag is on unless a case says otherwise.
-    beforeEach(() => {
-      mocks.hasActiveWorkspace = false;
-      mocks.serverConfigState.featureFlags.enableAgentShare = true;
-      mocks.shareStatus = null;
-    });
-
-    it('offers the share entry to a personal agent owner', () => {
-      render(<Header />);
-
-      expect(screen.getByTestId('share-entry-icon')).toBeInTheDocument();
-    });
-
-    // Outside the rollout allowlist the entry is hidden entirely …
-    it('hides the share entry when the account may not publish and has no live share', () => {
-      mocks.serverConfigState.featureFlags.enableAgentShare = false;
-      mocks.shareStatus = null;
-
+    // Agent sharing runs a visitor's conversation on the creator's account, so
+    // the capability is contributed by the deployment that does that
+    // accounting. This file owns only what the header does with the answer;
+    // the rules themselves are tested with the slot's real implementation.
+    it('offers no share entry by default', () => {
       render(<Header />);
 
       expect(screen.queryByTestId('share-entry-icon')).toBeNull();
-    });
-
-    // … unless a share is already live: an owner rolled back out of the
-    // allowlist still needs the entry to reach (and revoke) it.
-    it('keeps the share entry for a live share when the account may not publish', () => {
-      mocks.serverConfigState.featureFlags.enableAgentShare = false;
-      mocks.shareStatus = { visibility: 'link' };
-
-      render(<Header />);
-
-      expect(screen.getByTestId('share-entry-icon')).toBeInTheDocument();
     });
 
     it('hides the share entry while the capability is still unresolved', () => {
-      mocks.serverConfigState.featureFlags.enableAgentShare = undefined;
-      mocks.shareStatus = null;
+      mocks.shareSupport = { supported: true, visible: undefined };
 
       render(<Header />);
 
       expect(screen.queryByTestId('share-entry-icon')).toBeNull();
     });
 
-    // Unlike the rollout flag above, `enableBusinessFeatures` is structural:
-    // an OSS deployment has no Agent Share surface at all, server-enforced by
-    // `ENABLE_BUSINESS_FEATURES` — there is no live share to revoke there, so
-    // hiding the entry entirely (not just disabling publish) is correct.
-    it('hides the share entry on a deployment without business features', () => {
-      mocks.serverConfigState.serverConfig.enableBusinessFeatures = false;
+    it('offers the share entry when the deployment reports it visible', () => {
+      mocks.shareSupport = { supported: true, visible: true };
 
       render(<Header />);
 
-      expect(screen.queryByTestId('share-entry-icon')).toBeNull();
+      expect(screen.getByTestId('share-entry-icon')).toBeInTheDocument();
     });
 
-    it('hides the share entry for a workspace agent', () => {
-      mocks.hasActiveWorkspace = true;
-
-      render(<Header />);
-
-      expect(screen.queryByTestId('share-entry-icon')).toBeNull();
-    });
-
-    // Share settings are a sibling tab of the profile group now, so the entry
+    // Share settings are a sibling tab of the profile group, so the entry
     // navigates instead of opening a modal.
     it('navigates to the share tab', () => {
+      mocks.shareSupport = { supported: true, visible: true };
+
       render(<Header />);
 
       fireEvent.click(screen.getByTestId('share-entry-icon'));
@@ -384,7 +430,8 @@ describe('Agent profile Header', () => {
   it.each([
     ['the role cannot edit content', { canEditResource: true, permission: false }],
     ['General Access is view-only', { canEditResource: false, permission: true }],
-  ])('disables the config entries when %s', (_label, { canEditResource, permission }) => {
+  ])('disables the mobile config entries when %s', (_label, { canEditResource, permission }) => {
+    vi.stubGlobal('__MOBILE__', true);
     mocks.permission.allowed = permission;
     mocks.resourceAccess.canEditResource = canEditResource;
     // No global mock reset in this file, so the shared spy carries calls in
@@ -394,7 +441,7 @@ describe('Agent profile Header', () => {
     render(<Header />);
 
     const settings = screen.getByRole('button', { name: 'advancedSettings' });
-    const permissionEntry = screen.getByRole('button', { name: 'permission.page.entry' });
+    const permissionEntry = screen.getByRole('button', { name: 'permission.page.agentEntry' });
 
     expect(settings).toBeDisabled();
     expect(permissionEntry).toBeDisabled();
@@ -425,29 +472,47 @@ describe('Agent profile Header', () => {
     ).toBeInTheDocument();
   });
 
+  it('copies the Agent ID from the actions menu', async () => {
+    render(<Header />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'agent.copyId' }));
+
+    await waitFor(() => expect(mocks.copyToClipboard).toHaveBeenCalledWith('agent-1'));
+  });
+
+  it('leaves the config entries to the sidebar on desktop', () => {
+    render(<Header />);
+
+    expect(screen.queryByRole('button', { name: 'advancedSettings' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'permission.page.agentEntry' })).toBeNull();
+  });
+
   it('shows workspace resource permission controls for the LobeAI inbox agent', () => {
+    vi.stubGlobal('__MOBILE__', true);
     mocks.agentState.isInbox = true;
 
     render(<Header />);
 
-    expect(screen.getByRole('button', { name: 'permission.page.entry' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'permission.page.agentEntry' })).toBeInTheDocument();
     expect(screen.getByTestId('access-level-resource-id')).toHaveTextContent('agent-1');
   });
 
-  it('opens the Permission page from the menu entry', () => {
+  it('opens the Permission page from the mobile menu entry', () => {
+    vi.stubGlobal('__MOBILE__', true);
     render(<Header />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'permission.page.entry' }));
+    fireEvent.click(screen.getByRole('button', { name: 'permission.page.agentEntry' }));
 
     expect(mocks.navigate).toHaveBeenCalledWith('/agent/agent-1/permission');
   });
 
   it('keeps the Permission entry on a private workspace agent — its model / environment policies still apply once shared', () => {
+    vi.stubGlobal('__MOBILE__', true);
     mocks.agentState.visibility = 'private';
 
     render(<Header />);
 
-    expect(screen.getByRole('button', { name: 'permission.page.entry' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'permission.page.agentEntry' })).toBeInTheDocument();
     // Member access is meaningless while private, so the tag stays unbound.
     expect(screen.getByTestId('access-level-resource-id')).toHaveTextContent('');
   });
@@ -483,6 +548,22 @@ describe('Agent profile Header', () => {
     expect(exportedMarkdown).toContain('# Test Agent');
     expect(exportedMarkdown).not.toContain('You are helpful.');
     expect(exportedMarkdown).not.toContain('settingAgent.prompt.title');
+  });
+
+  it('should export the saved prompt when the Instruction editor is not mounted', async () => {
+    mocks.profileState.editor = {
+      getDocument: vi.fn((format: string) => {
+        throw new Error(`DataSource for type "${format}" is not registered.`);
+      }),
+    };
+
+    render(<Header />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'pageEditor.menu.export.markdown' }));
+
+    await waitFor(() => expect(URL.createObjectURL).toHaveBeenCalled());
+
+    await expect(getLatestExportedBlob().text()).resolves.toContain('You are helpful.');
   });
 
   it('should ignore the hidden editor when exporting heterogeneous agent markdown', async () => {

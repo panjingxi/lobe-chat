@@ -24,6 +24,40 @@ export interface AgentRankItem {
   title: string | null;
 }
 
+/** An agent whose execution is routed to a specific device — see the device detail page. */
+export interface DeviceBoundAgentItem {
+  avatar: string | null;
+  backgroundColor: string | null;
+  id: string;
+  /** Personal name; resolve the label with `agentDisplayName(item, fallback)`. */
+  name: string | null;
+  title: string | null;
+  visibility: 'private' | 'public';
+}
+
+/** Who created an agent, for surfaces that name the person to ask about it. */
+export interface AgentCreatorInfo {
+  avatar: string | null;
+  fullName: string | null;
+  userId: string;
+  username: string | null;
+}
+
+/**
+ * A fixed public Workspace Agent pinning a device as its run device — listed by
+ * the device remove / make-private dialog so the caller can unbind it or see
+ * whom to ask.
+ */
+export interface DeviceFixedAgentBindingItem extends DeviceBoundAgentItem {
+  /**
+   * Whether the caller may switch it back to member choice: only the agent's
+   * creator or the workspace primary owner may write its execution-target
+   * policy (the same gate `agent.updateAgentConfig` applies).
+   */
+  canUnbind: boolean;
+  creator: AgentCreatorInfo;
+}
+
 export interface LobeAgentConfig {
   /**
    * Agency configuration: device binding, heterogeneous agent provider, etc.
@@ -130,6 +164,7 @@ export const CreateAgentSchema = z.object({
   editorData: z.unknown().optional(),
   fewShots: z.unknown().optional(),
   marketIdentifier: z.string().nullish(),
+  metadata: z.record(z.string(), z.unknown()).nullish(),
   model: z.string().nullish(),
   name: z.string().nullish(),
   openingMessage: z.string().nullish(),

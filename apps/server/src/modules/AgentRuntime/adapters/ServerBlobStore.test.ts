@@ -15,7 +15,9 @@ const { getFileAccessUrl, uploadBase64 } = vi.hoisted(() => ({
 }));
 
 vi.mock('@/server/services/file', () => ({
-  FileService: vi.fn().mockImplementation(() => ({ getFileAccessUrl, uploadBase64 })),
+  FileService: vi.fn().mockImplementation(function () {
+    return { getFileAccessUrl, uploadBase64 };
+  }),
 }));
 
 describe('ServerBlobStore', () => {
@@ -32,12 +34,14 @@ describe('ServerBlobStore', () => {
     await store.resolveUrl({ id: 'file-1' });
 
     expect(FileService).toHaveBeenCalledTimes(1);
-    expect(uploadBase64).toHaveBeenCalledWith('BASE64', 'files/image.png');
+    expect(uploadBase64).toHaveBeenCalledWith('BASE64', 'files/image.png', {
+      ref: { type: 'message' },
+    });
     expect(getFileAccessUrl).toHaveBeenCalledWith({ id: 'file-1' });
   });
 
   it('surfaces missing storage configuration only when blob IO is requested', async () => {
-    vi.mocked(FileService).mockImplementationOnce(() => {
+    vi.mocked(FileService).mockImplementationOnce(function () {
       throw new Error('S3 environment variables are not set completely');
     });
     const createStore = () => new ServerBlobStore({} as LobeChatDatabase, 'user-1');

@@ -1,9 +1,12 @@
-import { HotkeyEnum, HotkeyGroupEnum, HotkeyScopeEnum } from '@lobechat/const/hotkeys';
+import {
+  HotkeyEnum,
+  HotkeyGroupEnum,
+  HOTKEYS_REGISTRATION,
+  HotkeyScopeEnum,
+} from '@lobechat/const/hotkeys';
 import type { HotkeyId } from '@lobechat/types';
 import { act, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-import { HOTKEYS_REGISTRATION } from '@/const/hotkeys';
 
 import { useToggleTerminalPanelHotkey } from './chatScope';
 
@@ -20,7 +23,9 @@ vi.mock('@lobechat/const', async (importOriginal) => ({
 
 vi.mock('@/store/global', () => ({
   useGlobalStore: (selector: (state: { toggleTerminalPanel: () => void }) => unknown) =>
-    selector({ toggleTerminalPanel: mocks.toggleTerminalPanel }),
+    selector({
+      toggleTerminalPanel: mocks.toggleTerminalPanel,
+    }),
 }));
 
 vi.mock('./useHotkeyById', () => ({
@@ -61,6 +66,30 @@ describe('useToggleTerminalPanelHotkey', () => {
       group: HotkeyGroupEnum.Conversation,
       id: HotkeyEnum.ToggleTerminalPanel,
       keys: 'ctrl+backquote',
+      scopes: [HotkeyScopeEnum.Chat],
+    });
+  });
+
+  it('leaves the binding off when the caller has no shell to open', () => {
+    renderHook(() => useToggleTerminalPanelHotkey(false));
+
+    expect(mocks.useHotkeyById).toHaveBeenCalledWith(
+      HotkeyEnum.ToggleTerminalPanel,
+      expect.any(Function),
+      {
+        enableOnContentEditable: true,
+        enabled: false,
+      },
+    );
+  });
+});
+
+describe('FindInTopic hotkey registration', () => {
+  it('registers Mod+F in the chat scope for the floating find bar', () => {
+    expect(HOTKEYS_REGISTRATION).toContainEqual({
+      group: HotkeyGroupEnum.Conversation,
+      id: HotkeyEnum.FindInTopic,
+      keys: 'mod+f',
       scopes: [HotkeyScopeEnum.Chat],
     });
   });

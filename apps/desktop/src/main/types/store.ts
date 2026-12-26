@@ -1,4 +1,5 @@
 import type {
+  CompletionSoundSettings,
   DataSyncConfig,
   ImessageBridgeConfig,
   NetworkProxySettings,
@@ -9,13 +10,47 @@ import type { HeteroSessionDirPref } from '@lobechat/types';
 
 export interface ElectronMainStore {
   appTrayVisible: boolean;
+  completionSound?: Partial<Omit<CompletionSoundSettings, 'systemSoundDisabled'>> & {
+    directory?: string;
+    files?: { file: string; mime: string }[];
+  };
   dataSyncConfig: DataSyncConfig;
+  /**
+   * Settings → About → Debug logs: packaged builds also write `debug` records to
+   * `<userData>/logs/*.jsonl`. Dev builds always do.
+   */
+  debugLoggingEnabled: boolean;
+  /**
+   * Epoch milliseconds at which `debugLoggingEnabled` turns itself off. Absent means it
+   * stays on until the user turns it off (`modules/debugLogging`).
+   */
+  debugLoggingExpiresAt?: number;
   /**
    * Explicit completion state for the multi-step desktop onboarding flow.
    * Undefined preserves the legacy behavior for users who completed onboarding
    * before this marker existed.
+   *
+   * This covers only the device's local first-run setup. It is not the
+   * account onboarding (`users.onboarding.finishedAt`): the renderer checks
+   * that after sign-in and sends unfinished accounts to `/onboarding`.
    */
   desktopOnboardingCompleted?: boolean;
+  /**
+   * This install's ASC/1 Executor identity for the one-time device secret channel: an Ed25519
+   * key pair whose seed is wrapped by the OS keychain. Copying a dev instance does not copy the
+   * keychain entry, so a copied seed does not open.
+   */
+  deviceSecretIdentity: StoredDeviceSecretIdentity | null;
+  /**
+   * What the person saw when pairing each client in `deviceSecretPairedClients`, keyed by its
+   * public key, so Settings can name it. Display only: pairing is decided by the key list.
+   */
+  deviceSecretPairedClientInfo: Record<string, StoredDeviceSecretPairedClientInfo>;
+  /**
+   * Public keys of the person's clients paired with this device (ASC Auth suite). Only a paired
+   * client can send a secret for an input that accepts any value, such as a password field.
+   */
+  deviceSecretPairedClients: string[];
   encryptedTokens: {
     accessToken?: string;
     expiresAt?: number;
@@ -24,13 +59,31 @@ export interface ElectronMainStore {
   };
   gatewayDeviceId: string;
   gatewayEnabled: boolean;
-  gatewayUrl: string;
+  /**
+   * Keep the computer from idle-sleeping while the device gateway connection
+   * is enabled, so the device stays reachable from other clients. The display
+   * can still sleep.
+   */
+  gatewayKeepAwake: boolean;
+  /**
+   * Device gateway address the user chose, used ahead of what the server
+   * advertises. Absent by default. Older installs persisted the official
+   * gateway here as a default, so that exact value reads as "not configured".
+   */
+  gatewayUrl?: string;
+  /**
+   * Legacy, account-less list of shared workspaces. An entry moves into
+   * `gatewayWorkspaceEnrollmentsByAccount` once the server shows the signed-in
+   * account enrolled it; until then it is kept but never restored.
+   */
+  gatewayWorkspaceEnrollments?: string[];
   /**
    * Workspaces this machine's personal gateway connection has been shared into
-   * (via the `enrollWorkspace` device RPC). Persisted so an app restart can
-   * re-open the workspace share connections without re-sharing from the web UI.
+   * (via the `enrollWorkspace` device RPC), per `<serverKey>#<userId>`.
+   * Persisted so an app restart can re-open the share connections without
+   * re-sharing from the web UI — only for the account that shared them.
    */
-  gatewayWorkspaceEnrollments: string[];
+  gatewayWorkspaceEnrollmentsByAccount: Record<string, string[]>;
   /**
    * Developer toggle: when true, hetero-agent (CC / Codex) CLI raw streams are
    * traced to disk even in packaged production builds. Dev builds always trace
@@ -56,8 +109,24 @@ export interface ElectronMainStore {
   localFileWorkspaceRoots: string[];
   networkProxy: NetworkProxySettings;
   pendingRestoreRoute: string;
+  /**
+   * Settings → About → Remote Debugging: open the Chromium DevTools protocol port on every
+   * launch, even in packaged builds, so agents can evaluate code, read store
+   * snapshots and take screenshots. Off by default; a change applies on restart.
+   */
+  remoteDebuggingEnabled: boolean;
   shortcuts: Record<string, string>;
   storagePath: string;
+  /**
+   * Device streaming, publisher side: viewer devices allowed to stream this Mac's desktop without
+   * the consent dialog, by device id. Only a SHA-256 of each viewer's credential is kept.
+   */
+  streamingUnattendedViewers: Record<string, { grantedAt: number; hash: string; name: string }>;
+  /**
+   * Device streaming, viewer side: the unattended credential each publisher Mac issued to this
+   * device, by publisher device id, encrypted with safeStorage (base64).
+   */
+  streamingViewerCredentials: Record<string, string>;
   themeMode: 'dark' | 'light' | 'system';
   updateChannel: UpdateChannel;
   /** Shell used for agent command execution on Windows (ignored elsewhere). */
@@ -65,3 +134,17 @@ export interface ElectronMainStore {
 }
 
 export type StoreKey = keyof ElectronMainStore;
+
+export interface StoredDeviceSecretPairedClientInfo {
+  /** The name the client gave when it asked to pair, as the confirmation showed it. */
+  name?: string;
+  pairedAt: number;
+}
+
+export interface StoredDeviceSecretIdentity {
+  createdAt: number;
+  /** Raw 32-byte Ed25519 public key, base64url. */
+  publicKey: string;
+  /** base64 `safeStorage` ciphertext of the base64url Ed25519 seed. */
+  wrappedSeed: string;
+}

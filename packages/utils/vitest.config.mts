@@ -1,4 +1,5 @@
 import { join, resolve } from 'node:path';
+
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
@@ -6,11 +7,10 @@ export default defineConfig({
     alias: {
       '@/const': resolve(__dirname, '../const/src'),
       '@/utils': resolve(__dirname, './src'),
+      '@/server': resolve(__dirname, '../../apps/server/src'),
       '@': resolve(__dirname, '../../src'),
-
     },
     coverage: {
-      all: false,
       reporter: ['text', 'json', 'lcov', 'text-summary'],
     },
     environment: 'happy-dom',

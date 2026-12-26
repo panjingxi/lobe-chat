@@ -5,62 +5,81 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { generateTrustedClientToken, getTrustedClientTokenForSession } from '@/libs/trusted-client';
 
-import { extractAccessToken, LOBEHUB_SKILL_DISCOVERY_TIMEOUT_MS, MarketService } from './index';
+import {
+  extractAccessToken,
+  LOBEHUB_SKILL_DISCOVERY_CONCURRENCY,
+  LOBEHUB_SKILL_DISCOVERY_TIMEOUT_MS,
+  MarketService,
+} from './index';
 
 // Mock dependencies before importing the module under test
 vi.mock('@lobehub/market-sdk', () => {
-  const MarketSDK = vi.fn().mockImplementation(() => ({
-    agentGroups: {
-      getAgentGroupDetail: vi.fn(),
-      getAgentGroupList: vi.fn(),
-    },
-    agents: {
-      createEvent: vi.fn(),
-      getAgentDetail: vi.fn(),
-      getAgentList: vi.fn(),
-      increaseInstallCount: vi.fn(),
-    },
-    auth: {
-      exchangeOAuthToken: vi.fn(),
-      getOAuthHandoff: vi.fn(),
-      getUserInfo: vi.fn(),
-    },
-    connect: {
-      listConnections: vi.fn(),
-    },
-    feedback: {
-      submitFeedback: vi.fn(),
-    },
-    fetchM2MToken: vi.fn(),
-    headers: {},
-    marketSkills: {
-      downloadSkill: vi.fn(),
-      getCategories: vi.fn(),
-      getComments: vi.fn(),
-      getDownloadUrl: vi.fn(),
-      getRatingDistribution: vi.fn(),
-      getSkillDetail: vi.fn(),
-      getSkillList: vi.fn(),
-    },
-    plugins: {
-      callCloudGateway: vi.fn(),
-      createEvent: vi.fn(),
-      getPluginManifest: vi.fn(),
-      reportCall: vi.fn(),
-      reportInstallation: vi.fn(),
-      runBuildInTool: vi.fn(),
-    },
-    skills: {
-      callTool: vi.fn(),
-      listLiveTools: vi.fn(),
-      listTools: vi.fn(),
-    },
-    user: {
-      getUserInfo: vi.fn(),
-      register: vi.fn(),
-    },
-  }));
-  return { MarketSDK };
+  const MarketSDK = vi.fn(function () {
+    return {
+      agentGroups: {
+        getAgentGroupDetail: vi.fn(),
+        getAgentGroupList: vi.fn(),
+      },
+      agents: {
+        createEvent: vi.fn(),
+        getAgentDetail: vi.fn(),
+        getAgentList: vi.fn(),
+        increaseInstallCount: vi.fn(),
+      },
+      auth: {
+        exchangeOAuthToken: vi.fn(),
+        getOAuthHandoff: vi.fn(),
+        getUserInfo: vi.fn(),
+      },
+      connect: {
+        authorize: vi.fn(),
+        getHealth: vi.fn(),
+        getStatus: vi.fn(),
+        listConnections: vi.fn(),
+        revoke: vi.fn(),
+      },
+      feedback: {
+        submitFeedback: vi.fn(),
+      },
+      fetchM2MToken: vi.fn(),
+      headers: {},
+      marketSkills: {
+        downloadSkill: vi.fn(),
+        getCategories: vi.fn(),
+        getComments: vi.fn(),
+        getDownloadUrl: vi.fn(),
+        getRatingDistribution: vi.fn(),
+        getSkillDetail: vi.fn(),
+        getSkillList: vi.fn(),
+      },
+      plugins: {
+        callCloudGateway: vi.fn(),
+        createEvent: vi.fn(),
+        getPluginManifest: vi.fn(),
+        reportCall: vi.fn(),
+        reportInstallation: vi.fn(),
+        runBuildInTool: vi.fn(),
+      },
+      skills: {
+        callTool: vi.fn(),
+        listLiveTools: vi.fn(),
+        listTools: vi.fn(),
+      },
+      user: {
+        getUserInfo: vi.fn(),
+        register: vi.fn(),
+      },
+      userPublish: {
+        claimAssetByIdentifier: vi.fn(),
+        deletePlugin: vi.fn(),
+        listPlugins: vi.fn(),
+        publishPlugin: vi.fn(),
+        publishPluginVersion: vi.fn(),
+        updatePluginStatus: vi.fn(),
+      },
+    };
+  });
+  return { MarketAPIError: class extends Error {}, MarketSDK };
 });
 
 vi.mock('@/libs/trusted-client', () => ({
@@ -461,6 +480,30 @@ describe('MarketService', () => {
       });
     });
 
+    it('should keep error_description when Market rejects the request with a flat auth error', async () => {
+      const service = new MarketService();
+      const authError = Object.assign(new Error('invalid_trust_token'), {
+        errorBody: { error: 'invalid_trust_token', error_description: 'Token expired' },
+        status: 401,
+      });
+      (service as any).market.skills.callTool = vi.fn().mockRejectedValue(authError);
+
+      const result = await service.executeLobehubSkill({
+        args: {},
+        provider: 'notion',
+        toolName: 'notion-fetch',
+      });
+
+      expect(result).toEqual({
+        content: JSON.stringify({
+          error: 'invalid_trust_token',
+          error_description: 'Token expired',
+        }),
+        error: { code: 'invalid_trust_token', message: 'invalid_trust_token: Token expired' },
+        success: false,
+      });
+    });
+
     it('should use a generic failure message when an unsuccessful response has no detail', async () => {
       const service = new MarketService();
       const mockCallTool = vi.fn().mockResolvedValue({
@@ -493,7 +536,10 @@ describe('MarketService', () => {
       (service as any).market.skills.listLiveTools = vi.fn().mockResolvedValue(liveResponse);
       (service as any).market.skills.listTools = vi.fn().mockResolvedValue({ tools: [] });
 
-      await expect(service.listSkillTools('posthog')).resolves.toBe(liveResponse);
+      await expect(service.listSkillTools('posthog')).resolves.toEqual({
+        ...liveResponse,
+        source: 'live',
+      });
 
       expect((service as any).market.skills.listLiveTools).toHaveBeenCalledWith('posthog');
       expect((service as any).market.skills.listTools).not.toHaveBeenCalled();
@@ -507,7 +553,10 @@ describe('MarketService', () => {
       (service as any).market.skills.listLiveTools = vi.fn().mockRejectedValue(new Error('boom'));
       (service as any).market.skills.listTools = vi.fn().mockResolvedValue(staticResponse);
 
-      await expect(service.listSkillTools('posthog')).resolves.toBe(staticResponse);
+      await expect(service.listSkillTools('posthog')).resolves.toEqual({
+        ...staticResponse,
+        source: 'static',
+      });
 
       expect((service as any).market.skills.listLiveTools).toHaveBeenCalledWith('posthog');
       expect((service as any).market.skills.listTools).toHaveBeenCalledWith('posthog');
@@ -521,7 +570,10 @@ describe('MarketService', () => {
       (service as any).market.skills.listLiveTools = vi.fn().mockResolvedValue({ tools: [] });
       (service as any).market.skills.listTools = vi.fn().mockResolvedValue(staticResponse);
 
-      await expect(service.listSkillTools('posthog')).resolves.toBe(staticResponse);
+      await expect(service.listSkillTools('posthog')).resolves.toEqual({
+        ...staticResponse,
+        source: 'static',
+      });
 
       expect((service as any).market.skills.listTools).toHaveBeenCalledWith('posthog');
     });
@@ -534,7 +586,10 @@ describe('MarketService', () => {
       (service as any).market.skills.listLiveTools = vi.fn().mockResolvedValue(null);
       (service as any).market.skills.listTools = vi.fn().mockResolvedValue(staticResponse);
 
-      await expect(service.listSkillTools('posthog')).resolves.toBe(staticResponse);
+      await expect(service.listSkillTools('posthog')).resolves.toEqual({
+        ...staticResponse,
+        source: 'static',
+      });
 
       expect((service as any).market.skills.listTools).toHaveBeenCalledWith('posthog');
     });
@@ -633,6 +688,26 @@ describe('MarketService', () => {
       expect(manifests[0].identifier).toBe('linear');
     });
 
+    it('lists tools only for the requested providers', async () => {
+      const service = new MarketService();
+      (service as any).market.connect.listConnections = vi.fn().mockResolvedValue({
+        connections: [
+          { icon: '🐦', providerId: 'twitter', providerName: 'Twitter' },
+          { icon: '📋', providerId: 'linear', providerName: 'Linear' },
+        ],
+      });
+      const listTools = vi.fn().mockResolvedValue({
+        tools: [{ description: 'Create', inputSchema: {}, name: 'create' }],
+      });
+      (service as any).market.skills.listTools = listTools;
+
+      const manifests = await service.getLobehubSkillManifests({ providerIds: ['linear'] });
+
+      expect(manifests.map((m) => m.identifier)).toEqual(['linear']);
+      expect(listTools).toHaveBeenCalledTimes(1);
+      expect(listTools.mock.calls[0][0]).toBe('linear');
+    });
+
     it('should use the static Notion provider label for manifests', async () => {
       const service = new MarketService();
       (service as any).market.connect.listConnections = vi.fn().mockResolvedValue({
@@ -671,7 +746,9 @@ describe('MarketService', () => {
 
       const manifests = await service.getLobehubSkillManifests();
 
-      expect((service as any).market.skills.listLiveTools).toHaveBeenCalledWith('posthog');
+      expect((service as any).market.skills.listLiveTools).toHaveBeenCalledWith('posthog', {
+        signal: expect.any(AbortSignal),
+      });
       expect((service as any).market.skills.listTools).not.toHaveBeenCalled();
       expect(manifests).toHaveLength(1);
       expect(manifests[0]).toMatchObject({
@@ -763,6 +840,233 @@ describe('MarketService', () => {
       expect(manifests).toHaveLength(1);
       expect(manifests[0].identifier).toBe('working');
     });
+
+    it('should fetch provider tools concurrently and keep connection order', async () => {
+      const service = new MarketService();
+      (service as any).market.connect.listConnections = vi.fn().mockResolvedValue({
+        connections: [
+          { providerId: 'linear', providerName: 'Linear' },
+          { providerId: 'github', providerName: 'GitHub' },
+        ],
+      });
+      const pending = new Map<string, (value: unknown) => void>();
+      (service as any).market.skills.listTools = vi.fn().mockImplementation(
+        (id: string) =>
+          new Promise((resolve) => {
+            pending.set(id, resolve);
+          }),
+      );
+
+      const result = service.getLobehubSkillManifests();
+
+      // A serial loop would only have issued the first request here.
+      await vi.waitFor(() =>
+        expect((service as any).market.skills.listTools).toHaveBeenCalledTimes(2),
+      );
+
+      pending.get('github')!({ tools: [{ description: 'Repo', inputSchema: {}, name: 'repo' }] });
+      pending.get('linear')!({ tools: [{ description: 'Issue', inputSchema: {}, name: 'issue' }] });
+
+      const manifests = await result;
+      expect(manifests.map((manifest) => manifest.identifier)).toEqual(['linear', 'github']);
+    });
+
+    it('should cap how many provider tool lists are fetched at once', async () => {
+      const service = new MarketService();
+      const connectionCount = LOBEHUB_SKILL_DISCOVERY_CONCURRENCY + 3;
+      (service as any).market.connect.listConnections = vi.fn().mockResolvedValue({
+        connections: Array.from({ length: connectionCount }, (_, index) => ({
+          providerId: `provider-${index}`,
+        })),
+      });
+      let inFlight = 0;
+      let maxInFlight = 0;
+      (service as any).market.skills.listTools = vi.fn().mockImplementation(async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        return { tools: [{ description: 'Do', inputSchema: {}, name: 'do' }] };
+      });
+
+      const manifests = await service.getLobehubSkillManifests();
+
+      expect(manifests).toHaveLength(connectionCount);
+      expect(maxInFlight).toBe(LOBEHUB_SKILL_DISCOVERY_CONCURRENCY);
+    });
+
+    it('should bound each provider request and fall back to static tools on live timeout', async () => {
+      const service = new MarketService();
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+      const timeoutError = new Error('The operation was aborted due to timeout');
+      timeoutError.name = 'TimeoutError';
+      (service as any).market.connect.listConnections = vi.fn().mockResolvedValue({
+        connections: [{ providerId: 'posthog', providerName: 'Workspace' }],
+      });
+      (service as any).market.skills.listLiveTools = vi.fn().mockRejectedValue(timeoutError);
+      (service as any).market.skills.listTools = vi.fn().mockResolvedValue({
+        tools: [{ description: 'Query', inputSchema: {}, name: 'query' }],
+      });
+
+      try {
+        const manifests = await service.getLobehubSkillManifests();
+
+        expect(manifests.map((manifest) => manifest.identifier)).toEqual(['posthog']);
+        const signalArg = { signal: expect.any(AbortSignal) };
+        expect((service as any).market.skills.listLiveTools).toHaveBeenCalledWith(
+          'posthog',
+          signalArg,
+        );
+        expect((service as any).market.skills.listTools).toHaveBeenCalledWith('posthog', signalArg);
+        // listConnections + live probe + static fallback each get their own budget.
+        expect(timeoutSpy).toHaveBeenCalledTimes(3);
+        expect(timeoutSpy).toHaveBeenCalledWith(LOBEHUB_SKILL_DISCOVERY_TIMEOUT_MS);
+      } finally {
+        timeoutSpy.mockRestore();
+      }
+    });
+
+    it('should report each failed provider through onError', async () => {
+      const service = new MarketService();
+      const onError = vi.fn();
+      const providerError = new Error('Failed');
+      (service as any).market.connect.listConnections = vi.fn().mockResolvedValue({
+        connections: [{ providerId: 'failing' }, { providerId: 'working' }],
+      });
+      (service as any).market.skills.listTools = vi
+        .fn()
+        .mockImplementation((id: string) =>
+          id === 'failing'
+            ? Promise.reject(providerError)
+            : Promise.resolve({ tools: [{ description: 'Work', inputSchema: {}, name: 'work' }] }),
+        );
+
+      const manifests = await service.getLobehubSkillManifests({ onError });
+
+      expect(manifests.map((manifest) => manifest.identifier)).toEqual(['working']);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(providerError, 'failing');
+    });
+
+    it('should report a failed connection lookup through onError', async () => {
+      const service = new MarketService();
+      const onError = vi.fn();
+      const lookupError = new Error('The operation was aborted due to timeout');
+      (service as any).market.connect.listConnections = vi.fn().mockRejectedValue(lookupError);
+
+      const manifests = await service.getLobehubSkillManifests({ onError });
+
+      expect(manifests).toEqual([]);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(lookupError);
+    });
+  });
+
+  describe('MCP owner management & GitHub connect', () => {
+    it('delegates plugin listing, claiming, status updates, and deletion to userPublish', async () => {
+      const service = new MarketService();
+      const listed = { data: [{ identifier: 'ios-sim', status: 'published' }] };
+      const claimed = { success: true };
+      const statusResult = { identifier: 'ios-sim', status: 'unpublished', success: true };
+      const deleted = { success: true };
+
+      vi.mocked(service.market.userPublish.listPlugins).mockResolvedValue(listed as any);
+      vi.mocked(service.market.userPublish.claimAssetByIdentifier).mockResolvedValue(claimed);
+      vi.mocked(service.market.userPublish.updatePluginStatus).mockResolvedValue(statusResult);
+      vi.mocked(service.market.userPublish.deletePlugin).mockResolvedValue(deleted);
+
+      expect(await service.listOwnPlugins()).toEqual(listed);
+      expect(
+        await service.claimPlugin('ios-sim', { repositoryUrl: 'https://github.com/org/ios-sim' }),
+      ).toEqual(claimed);
+      expect(service.market.userPublish.claimAssetByIdentifier).toHaveBeenCalledWith(
+        'ios-sim',
+        'plugin',
+        { repositoryUrl: 'https://github.com/org/ios-sim' },
+      );
+      expect(await service.updatePluginStatus('ios-sim', 'unpublished')).toEqual(statusResult);
+      expect(service.market.userPublish.updatePluginStatus).toHaveBeenCalledWith(
+        'ios-sim',
+        'unpublished',
+      );
+      expect(await service.deletePlugin('ios-sim')).toEqual(deleted);
+      expect(service.market.userPublish.deletePlugin).toHaveBeenCalledWith('ios-sim');
+    });
+
+    it('delegates plugin first publication and version updates to userPublish', async () => {
+      const service = new MarketService();
+      const firstResult = {
+        action: 'created' as const,
+        identifier: 'acme-mcp',
+        message: 'Publication created',
+        parsedUrl: { fullName: 'acme/mcp', owner: 'acme', repo: 'mcp' },
+        status: 'processing' as const,
+        success: true as const,
+        version: '1.0.0',
+        versionId: 10,
+        workflowRunId: 'wfr_123',
+      };
+      const versionResult = {
+        action: 'created' as const,
+        identifier: 'acme-mcp',
+        message: 'Successfully created acme-mcp@1.1.0',
+        version: '1.1.0',
+        versionId: 11,
+      };
+
+      vi.mocked(service.market.userPublish.publishPlugin).mockResolvedValue(firstResult);
+      vi.mocked(service.market.userPublish.publishPluginVersion).mockResolvedValue(versionResult);
+
+      const firstParams = {
+        description: 'Acme MCP server',
+        gitUrl: 'https://github.com/acme/mcp',
+        identifier: 'acme-mcp',
+        name: 'Acme MCP',
+        version: '1.0.0',
+      };
+      expect(await service.publishPlugin(firstParams)).toEqual(firstResult);
+      expect(service.market.userPublish.publishPlugin).toHaveBeenCalledWith(firstParams);
+
+      const versionData = { name: 'Acme MCP', version: '1.1.0' };
+      expect(await service.publishPluginVersion('acme-mcp', versionData)).toEqual(versionResult);
+      expect(service.market.userPublish.publishPluginVersion).toHaveBeenCalledWith(
+        'acme-mcp',
+        versionData,
+      );
+    });
+
+    it('delegates GitHub OAuth authorize, status, health, and revoke to isolated github-publisher provider', async () => {
+      const service = new MarketService();
+      const auth = {
+        authorization_id: 'auth-1234567890abcdef',
+        authorize_url: 'https://market.lobehub.com/connect/github-publisher/start?code=abc',
+        provider: 'github-publisher',
+        scopes: ['read:org', 'read:user', 'user:email'],
+      };
+      const status = { connected: true, username: 'octocat' };
+      const health = { healthy: true, provider: 'github-publisher', tokenStatus: 'unknown' };
+      const revoked = { success: true };
+
+      vi.mocked(service.market.connect.authorize).mockResolvedValue(auth as any);
+      vi.mocked(service.market.connect.getHealth).mockResolvedValue(health as any);
+      vi.mocked(service.market.connect.getStatus).mockResolvedValue(status as any);
+      vi.mocked(service.market.connect.revoke).mockResolvedValue(revoked as any);
+
+      expect(await service.authorizeGithubConnect()).toEqual(auth);
+      expect(service.market.connect.authorize).toHaveBeenCalledWith('github-publisher');
+      expect(
+        await service.authorizeGithubConnect({ scopes: ['read:org', 'read:user', 'user:email'] }),
+      ).toEqual(auth);
+      expect(service.market.connect.authorize).toHaveBeenCalledWith('github-publisher', {
+        scopes: ['read:org', 'read:user', 'user:email'],
+      });
+      expect(await service.getGithubConnectHealth()).toEqual(health);
+      expect(service.market.connect.getHealth).toHaveBeenCalledWith('github-publisher');
+      expect(await service.getGithubConnectStatus()).toEqual(status);
+      expect(service.market.connect.getStatus).toHaveBeenCalledWith('github-publisher');
+      expect(await service.revokeGithubConnect()).toEqual(revoked);
+      expect(service.market.connect.revoke).toHaveBeenCalledWith('github-publisher');
+    });
   });
 
   describe('skill comments & ratings', () => {
@@ -834,4 +1138,22 @@ describe('MarketService.searchSkill', () => {
       }),
     );
   });
+});
+
+describe('MarketService.getSkillCategories', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each([{ locale: 'zh-CN', q: 'meeting' }, undefined])(
+    'should forward category filters to Market: %j',
+    async (params) => {
+      const service = new MarketService();
+      const categories = [{ category: 'productivity-tasks', count: 2 }];
+      vi.mocked(service.market.marketSkills.getCategories).mockResolvedValue(categories);
+
+      expect(await service.getSkillCategories(params)).toEqual(categories);
+      if (params) expect(service.market.marketSkills.getCategories).toHaveBeenCalledWith(params);
+    },
+  );
 });

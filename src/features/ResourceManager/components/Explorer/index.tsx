@@ -1,7 +1,7 @@
 'use client';
 
 import { Flexbox } from '@lobehub/ui';
-import { memo, useMemo } from 'react';
+import { memo, type ReactNode, useMemo } from 'react';
 
 import AsyncBoundary from '@/components/AsyncBoundary';
 import { useFolderPath } from '@/features/ResourceManager/hooks/useFolderPath';
@@ -16,6 +16,7 @@ import { useFetchResources, useResourceStore } from '@/store/file/slices/resourc
 
 import { KnowledgeBaseListProvider } from '../KnowledgeBaseListProvider';
 import EmptyPlaceholder from './EmptyPlaceholder';
+import FileDetailPanel from './FileDetailPanel';
 import Header from './Header';
 import { useResetSelectionOnQueryChange } from './hooks/useResetSelectionOnQueryChange';
 import ListView from './ListView';
@@ -31,7 +32,12 @@ import { useCheckTaskStatus } from './useCheckTaskStatus';
  * It's a un-reusable component for business logic only.
  * So we depend on context, not props.
  */
-const ResourceExplorer = memo(() => {
+interface ResourceExplorerProps {
+  /** Rendered between the toolbar and the list (a library's cover header). */
+  hero?: ReactNode;
+}
+
+const ResourceExplorer = memo<ResourceExplorerProps>(({ hero }) => {
   // Sync store state with URL query parameters
   useResourceManagerUrlSync();
 
@@ -45,6 +51,7 @@ const ResourceExplorer = memo(() => {
     sortType,
     listVisibility,
     sourceFilter,
+    creatorFilter,
   ] = useResourceManagerStore((s) => [
     s.libraryId,
     s.category,
@@ -54,21 +61,26 @@ const ResourceExplorer = memo(() => {
     s.sortType,
     s.listVisibility,
     getResourceSourceFilter(s),
+    s.creatorFilter,
   ]);
 
   // Get folder path for empty state check
-  const { currentFolderSlug } = useFolderPath();
+  const { currentFolderId } = useFolderPath();
 
   // Build query params for SWR
   const queryParams = useMemo(
     () => ({
+      ...creatorFilter,
       // Only use category filter when NOT in a specific library
       // When viewing a library, show all items regardless of category
       category: libraryId ? undefined : category,
+      // Outside a library the explorer is the drive: every uploaded file,
+      // including those filed into libraries (tagged on the row), and no pages.
+      filesOnly: !libraryId,
       includeContentPreview: viewMode === 'masonry',
       libraryId,
-      parentId: currentFolderSlug || null,
-      showFilesInKnowledgeBase: false,
+      parentId: currentFolderId || null,
+      showFilesInKnowledgeBase: !libraryId,
       sortType,
       sorter,
       sourceFilter,
@@ -80,11 +92,12 @@ const ResourceExplorer = memo(() => {
     [
       category,
       libraryId,
-      currentFolderSlug,
+      currentFolderId,
       sortType,
       sorter,
       listVisibility,
       sourceFilter,
+      creatorFilter,
       viewMode,
     ],
   );
@@ -113,17 +126,21 @@ const ResourceExplorer = memo(() => {
   }));
 
   // Sort data using current sort settings
-  const data = sortFileList(rawData, sorter, sortType);
+  const data = sortFileList(rawData, sorter, sortType, { groupFolders: Boolean(libraryId) });
 
   // Check task status
   useCheckTaskStatus(data);
 
   useResetSelectionOnQueryChange({
     category,
-    currentFolderSlug,
+    currentFolderId,
     libraryId,
     searchQuery,
   });
+
+  // Inline split-screen dock: rendered next to the list so a file click can
+  // show its detail without leaving the surface.
+  const detailPanelMount = useMemo(() => <FileDetailPanel />, []);
 
   const showEmptyStatus = !isLoading && !isValidating && data?.length === 0;
 
@@ -131,37 +148,41 @@ const ResourceExplorer = memo(() => {
     <KnowledgeBaseListProvider>
       <Flexbox height={'100%'}>
         <Header />
-        <div style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
-          {/*
-            AsyncBoundary gates error → empty → data. `isLoading` stays false here
-            because the list/masonry views own their own skeletons (loading is a
-            content swap inside them, not a full relayout), so the boundary only
-            arbitrates the failed-vs-empty-vs-data precedence the call site got wrong.
-          */}
-          <AsyncBoundary
-            data={data}
-            empty={<EmptyPlaceholder />}
-            error={error}
-            errorVariant={'block'}
-            isEmpty={showEmptyStatus}
-            onRetry={() => mutate()}
-          >
-            {viewMode === 'list' ? (
-              <ListView
-                isLoading={isLoading}
-                isValidating={isValidating}
-                queryParams={queryParams}
-              />
-            ) : (
-              <MasonryView
-                isLoading={isLoading}
-                isValidating={isValidating}
-                queryParams={queryParams}
-              />
-            )}
-          </AsyncBoundary>
-          <SearchResultsOverlay />
-        </div>
+        {hero}
+        <Flexbox horizontal flex={1} style={{ minHeight: 0, overflow: 'hidden' }}>
+          <div style={{ flex: 1, overflow: 'hidden', position: 'relative', minWidth: 0 }}>
+            {/*
+              AsyncBoundary gates error → empty → data. `isLoading` stays false here
+              because the list/masonry views own their own skeletons (loading is a
+              content swap inside them, not a full relayout), so the boundary only
+              arbitrates the failed-vs-empty-vs-data precedence the call site got wrong.
+            */}
+            <AsyncBoundary
+              data={data}
+              empty={<EmptyPlaceholder />}
+              error={error}
+              errorVariant={'block'}
+              isEmpty={showEmptyStatus}
+              onRetry={() => mutate()}
+            >
+              {viewMode === 'list' ? (
+                <ListView
+                  isLoading={isLoading}
+                  isValidating={isValidating}
+                  queryParams={queryParams}
+                />
+              ) : (
+                <MasonryView
+                  isLoading={isLoading}
+                  isValidating={isValidating}
+                  queryParams={queryParams}
+                />
+              )}
+            </AsyncBoundary>
+            <SearchResultsOverlay />
+          </div>
+          {detailPanelMount}
+        </Flexbox>
       </Flexbox>
     </KnowledgeBaseListProvider>
   );

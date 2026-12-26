@@ -1,40 +1,74 @@
 import { isDesktop } from '@lobechat/const';
 import type { MarkdownProps } from '@lobehub/ui';
-import { Center, Empty, Flexbox, Image, Markdown } from '@lobehub/ui';
-import { Text, ToggleGroup } from '@lobehub/ui/base-ui';
-import { createStaticStyles, cssVar } from 'antd-style';
-import { CodeIcon, ExternalLinkIcon, EyeIcon, RefreshCwIcon } from 'lucide-react';
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Center,
+  Empty,
+  Flexbox,
+  Icon,
+  Image,
+  Markdown,
+  Text,
+  toast,
+  ToggleGroup,
+} from '@lobehub/ui';
+import { cssVar } from '@lobehub/ui/stylex/cssVar.stylex';
+import * as stylex from '@stylexjs/stylex';
+import { CodeIcon, ExternalLinkIcon, EyeIcon, LoaderCircleIcon, RefreshCwIcon } from 'lucide-react';
+import {
+  lazy,
+  memo,
+  type MutableRefObject,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useTranslation } from 'react-i18next';
+import { useInRouterContext } from 'react-router';
 
 import CodeEditorPane from '@/components/CodeEditorPane';
 import { applyHtmlPreviewBaseUrl, InlineHtmlPreview, isHtmlFile } from '@/components/HtmlPreview';
 import Loading from '@/components/Loading/CircleLoading';
+import type { ManagedDeviceWakeRefusal } from '@/features/ChatInput/ControlBar/reconnectDevice';
+import { showManagedDeviceWakeRefusal } from '@/features/ChatInput/ControlBar/showManagedDeviceWakeError';
 import {
   PublishHtmlArtifactLiveBar,
   PublishHtmlArtifactProvider,
   PublishHtmlArtifactTrigger,
 } from '@/features/Portal/LocalFile/PublishHtmlArtifactButton';
-import { useClientDataSWR } from '@/libs/swr';
-import { localFileKeys } from '@/libs/swr/keys';
-import { cloudSandboxService } from '@/services/cloudSandbox';
+import { ManagedDeviceWakeEmptyState } from '@/features/WorkingDirectory/sources/ManagedDeviceWakeEmptyState';
+import { useManagedDeviceActivity } from '@/features/WorkingDirectory/sources/useManagedDeviceActivity';
+import { useManagedDeviceWake } from '@/features/WorkingDirectory/sources/useManagedDeviceWake';
+import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
 import { localFileService } from '@/services/electron/localFileService';
-import { type LocalFilePreview, projectFileService } from '@/services/projectFile';
 import { useChatStore } from '@/store/chat';
 import { chatPortalSelectors } from '@/store/chat/selectors';
-import { createLocalFileTabId } from '@/store/chat/slices/portal/helpers';
+import { createLocalFileTabId, getLocalFileTabId } from '@/store/chat/slices/portal/helpers';
+import { useDeviceList } from '@/store/device/useDeviceList';
+import {
+  type LocalFilePreviewTarget,
+  useLocalFilePreview,
+  useLocalFilePreviewStore,
+} from '@/store/localFilePreview';
+import { densityTokens } from '@/styles/density.stylex';
 import {
   parseSkillMarkdownFrontmatter,
   parseSkillMarkdownMetadata,
   type SkillMarkdownMetadataItem,
 } from '@/utils/skillMarkdown';
 
-import { extensionToLanguage, getFileExtension } from './Body.helpers';
+import { getFileExtension } from './Body.helpers';
+import { useExplicitLocalFileOpen } from './explicitOpenTracker';
+import { resolveLocalFileUnavailableReason } from './localFileDeviceState';
 import MarkdownImage from './MarkdownImage';
-import PreviewToolbar, { ToolbarActionButton } from './PreviewToolbar';
+import PreviewToolbar, { ToolbarActionButton, toolbarToggleClassNames } from './PreviewToolbar';
+import UnsupportedPreview from './UnsupportedPreview';
+import VideoPreview from './VideoPreview';
 
 // Deferred: pulls in react-pdf, only needed once a binary document is opened.
-const DocumentPreview = lazy(() => import('./DocumentPreview'));
+const DocumentPreview = lazy(() => import('@/features/FileViewer/Renderer/Document'));
 
 interface ImagePreviewProps {
   blob: Blob;
@@ -74,38 +108,44 @@ ImagePreview.displayName = 'ImagePreview';
 
 const MARKDOWN_EXTS = new Set(['md', 'mdx', 'markdown']);
 
-const frontmatterStyles = createStaticStyles(({ css }) => ({
-  card: css`
-    margin-block: 8px 12px;
-    margin-inline: 12px;
-    border: 1px solid ${cssVar.colorBorderSecondary};
-    border-radius: 8px;
-
-    background: ${cssVar.colorBgContainer};
-  `,
-  key: css`
-    flex-shrink: 0;
-
-    width: 96px;
-
-    font-family: ${cssVar.fontFamilyCode};
-    font-size: 12px;
-    color: ${cssVar.colorTextSecondary};
-  `,
-  row: css`
-    padding-block: 8px;
-    padding-inline: 12px;
-
-    &:not(:last-child) {
-      border-block-end: 1px solid ${cssVar.colorBorderSecondary};
-    }
-  `,
-  value: css`
-    min-width: 0;
-    font-size: 12px;
-    white-space: pre-wrap;
-  `,
-}));
+const frontmatterStyles = stylex.create({
+  card: {
+    marginBlockStart: '8px',
+    marginBlockEnd: '12px',
+    marginInline: '12px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: cssVar.colorBorderSecondary,
+    borderRadius: '8px',
+    backgroundColor: cssVar.colorBgContainer,
+    backgroundImage: 'none',
+  },
+  key: {
+    flexShrink: 0,
+    width: '96px',
+    fontFamily: cssVar.fontFamilyCode,
+    fontSize: '12px',
+    color: cssVar.colorTextSecondary,
+  },
+  row: {
+    paddingBlock: '8px',
+    paddingInline: densityTokens['--lobe-density-content-gap'],
+    borderBlockEndWidth: { 'default': '1px', ':last-child': 0 },
+    borderBlockEndStyle: { 'default': 'solid', ':last-child': 'none' },
+    borderBlockEndColor: { 'default': cssVar.colorBorderSecondary, ':last-child': 'currentColor' },
+  },
+  savingBar: {
+    flexShrink: 0,
+    borderBlockEndWidth: '1px',
+    borderBlockEndStyle: 'solid',
+    borderBlockEndColor: cssVar.colorBorderSecondary,
+    backgroundColor: cssVar.colorFillQuaternary,
+    backgroundImage: 'none',
+    fontSize: '12px',
+    color: cssVar.colorTextSecondary,
+  },
+  value: { minWidth: 0, fontSize: '12px', whiteSpace: 'pre-wrap' },
+});
 
 interface SkillFrontmatterPreviewCardProps {
   metadata: SkillMarkdownMetadataItem[];
@@ -115,11 +155,16 @@ const SkillFrontmatterPreviewCard = memo<SkillFrontmatterPreviewCardProps>(({ me
   if (metadata.length === 0) return null;
 
   return (
-    <Flexbox className={frontmatterStyles.card} style={{ flexShrink: 0 }}>
+    <Flexbox className={stylex.props(frontmatterStyles.card).className} style={{ flexShrink: 0 }}>
       {metadata.map((item) => (
-        <Flexbox horizontal align={'flex-start'} className={frontmatterStyles.row} key={item.key}>
-          <Text className={frontmatterStyles.key}>{item.key}</Text>
-          <Text className={frontmatterStyles.value}>{item.value}</Text>
+        <Flexbox
+          horizontal
+          align={'flex-start'}
+          className={stylex.props(frontmatterStyles.row).className}
+          key={item.key}
+        >
+          <Text className={stylex.props(frontmatterStyles.key).className}>{item.key}</Text>
+          <Text className={stylex.props(frontmatterStyles.value).className}>{item.value}</Text>
         </Flexbox>
       ))}
     </Flexbox>
@@ -140,11 +185,16 @@ interface TextPreviewPaneProps {
   ext: string;
   filePath: string;
   onReload?: () => Promise<unknown> | void;
-  onSaved?: (savedContent: string) => void;
+  /** Ensure a sleeping cloud machine is online before saving a cached file. */
+  onRequestDeviceOnline?: (action: 'reload' | 'save') => boolean;
+  /** Called when a save starts; returns the commit for the saved body. */
+  onSaveStart?: () => (savedContent: string) => void;
   readOnly?: boolean;
   reloading?: boolean;
   resourceBaseUrl?: string;
   sandboxTopicId?: string;
+  topicId?: string;
+  wakingForAction?: boolean;
   workingDirectory: string;
 }
 
@@ -157,11 +207,14 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
     ext,
     filePath,
     onReload,
-    onSaved,
+    onRequestDeviceOnline,
+    onSaveStart,
     readOnly = false,
     reloading = false,
     resourceBaseUrl,
     sandboxTopicId,
+    topicId,
+    wakingForAction = false,
     workingDirectory,
   }) => {
     const { t } = useTranslation('chat');
@@ -196,16 +249,17 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
       [content, tabId, readOnly, setLocalFileBuffer],
     );
 
-    const handleSave = useCallback(async () => {
+    const performSave = useCallback(async () => {
       if (readOnly) return;
 
       try {
+        const commitSaved = onSaveStart?.();
         const saved = await saveLocalFile({ deviceId, filePath, workingDirectory });
         if (saved === undefined) return;
         // Update SWR cache BEFORE clearing the buffer, otherwise React will
         // briefly render with buffer cleared but content still stale, causing
         // CodeMirror to setValue and reset the cursor.
-        onSaved?.(saved);
+        commitSaved?.(saved);
         setLocalFileBuffer(tabId, undefined);
       } catch {
         /* swallow — surfacing handled elsewhere if needed */
@@ -213,13 +267,19 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
     }, [
       deviceId,
       filePath,
-      onSaved,
+      onSaveStart,
       readOnly,
       saveLocalFile,
       setLocalFileBuffer,
       tabId,
       workingDirectory,
     ]);
+
+    const handleSave = useCallback(async () => {
+      if (readOnly) return;
+      if (onRequestDeviceOnline?.('save')) return;
+      await performSave();
+    }, [onRequestDeviceOnline, performSave, readOnly]);
 
     const { body, frontmatter } = useMemo(
       () => (isMarkdown ? parseSkillMarkdownFrontmatter(editingValue) : { body: editingValue }),
@@ -237,11 +297,12 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
               {...props}
               deviceId={deviceId}
               markdownFilePath={filePath}
+              topicId={topicId}
               workingDirectory={workingDirectory}
             />
           ),
         }) satisfies MarkdownProps['components'],
-      [deviceId, filePath, workingDirectory],
+      [deviceId, filePath, topicId, workingDirectory],
     );
 
     const [modeByScope, setModeByScope] = useState<Record<string, TextPreviewMode>>({});
@@ -254,6 +315,7 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
       [modeScopeKey],
     );
     const showHtmlPreview = isHtml && mode === 'render';
+    const showSourceView = showHtmlPreview || !(isMarkdown && mode === 'render');
     const [htmlPreviewRevision, setHtmlPreviewRevision] = useState(0);
     const handleReloadPreview = useCallback(async () => {
       await onReload?.();
@@ -291,8 +353,23 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
       >
         <Flexbox flex={1} height={'100%'} style={{ minHeight: 0, overflow: 'hidden' }}>
           <PublishHtmlArtifactLiveBar />
+          {wakingForAction && (
+            <Flexbox
+              horizontal
+              align={'center'}
+              className={stylex.props(frontmatterStyles.savingBar).className}
+              gap={6}
+              paddingBlock={6}
+              paddingInline={12}
+            >
+              <Icon spin icon={LoaderCircleIcon} />
+              <span>{t('workingPanel.localFile.cloudWaking.savingNotice')}</span>
+            </Flexbox>
+          )}
           <PreviewToolbar
+            deviceId={deviceId}
             path={filePath}
+            rootPath={workingDirectory}
             actions={
               <>
                 {isHtml && (
@@ -305,16 +382,17 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
                 )}
                 {canRender && (
                   <ToggleGroup
+                    classNames={toolbarToggleClassNames}
                     value={mode}
                     variant={'outlined'}
                     options={[
                       {
-                        icon: <EyeIcon size={14} />,
+                        icon: <EyeIcon size="1em" />,
                         label: t('workingPanel.localFile.preview.render'),
                         value: 'render',
                       },
                       {
-                        icon: <CodeIcon size={14} />,
+                        icon: <CodeIcon size="1em" />,
                         label: t(
                           isHtml
                             ? 'workingPanel.localFile.preview.source'
@@ -338,7 +416,10 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
             }
           />
           <Flexbox flex={1} height={'100%'} style={{ minHeight: 0, overflow: 'hidden' }}>
-            <div style={{ flex: 1, minHeight: 0, overflow: showHtmlPreview ? 'hidden' : 'auto' }}>
+            {/* The rendered-markdown branch scrolls here; the HTML preview and
+                the code editor each own their scrolling, and the editor needs
+                that so its gutter and status bar stay pinned. */}
+            <div style={{ flex: 1, minHeight: 0, overflow: showSourceView ? 'hidden' : 'auto' }}>
               {isMarkdown && mode === 'render' ? (
                 <>
                   <SkillFrontmatterPreviewCard metadata={frontmatterMetadata} />
@@ -357,9 +438,9 @@ const TextPreviewPane = memo<TextPreviewPaneProps>(
                 />
               ) : (
                 <CodeEditorPane
-                  language={extensionToLanguage(ext)}
+                  showStatusBar
+                  filePath={filePath}
                   readOnly={readOnly}
-                  style={{ fontSize: 12, minHeight: '100%' }}
                   value={editingValue}
                   onChange={readOnly ? undefined : handleCodeChange}
                   onSave={readOnly ? undefined : handleSave}
@@ -377,41 +458,72 @@ TextPreviewPane.displayName = 'TextPreviewPane';
 
 // ============== ActiveFileView ==============
 
+const RouterNavigateSync = memo<{ onNavigateRef: MutableRefObject<(path: string) => void> }>(
+  ({ onNavigateRef }) => {
+    const navigate = useWorkspaceAwareNavigate();
+    useEffect(() => {
+      onNavigateRef.current = (path: string) => navigate(path);
+    }, [navigate, onNavigateRef]);
+    return null;
+  },
+);
+
+RouterNavigateSync.displayName = 'LocalFileRouterNavigateSync';
+
+interface QueuedLocalFileOnlineEntry {
+  deviceId: string;
+  reload?: boolean;
+  save?: boolean;
+  tabId: string;
+  target: LocalFilePreviewTarget;
+}
+
+const QueuedDeviceWakeRunner = memo<{
+  deviceId: string;
+  onOnline: (deviceId: string) => void;
+  onWakeFailed: (
+    deviceId: string,
+    status: 'failed' | 'starting',
+    refusal?: ManagedDeviceWakeRefusal,
+  ) => void;
+}>(({ deviceId, onOnline, onWakeFailed }) => {
+  const { data: devices } = useDeviceList();
+  const device = devices?.find((item) => item.deviceId === deviceId);
+  const wake = useManagedDeviceWake(deviceId, { autoWake: true });
+
+  useEffect(() => {
+    if (!device?.online) return;
+    onOnline(deviceId);
+  }, [device?.online, deviceId, onOnline]);
+
+  useEffect(() => {
+    if (device?.online) return;
+    if (wake.status !== 'failed' && wake.status !== 'starting') return;
+    onWakeFailed(deviceId, wake.status, wake.refusal);
+  }, [device?.online, deviceId, onWakeFailed, wake.refusal, wake.status]);
+
+  return null;
+});
+
+QueuedDeviceWakeRunner.displayName = 'LocalFileQueuedDeviceWakeRunner';
+
 interface ActiveFileViewProps {
   activeTopicId?: string | null;
   allowExternalFilePreview?: boolean;
   deviceId?: string;
   filePath: string;
+  hasQueuedAction: boolean;
+  onQueueOnlineAction: (entry: {
+    action: 'reload' | 'save';
+    deviceId: string;
+    tabId: string;
+    target: LocalFilePreviewTarget;
+  }) => void;
   /** Read the file live from the topic's cloud sandbox instead of a filesystem. */
   sandboxTopicId?: string;
+  topicId?: string;
   workingDirectory: string;
 }
-
-/**
- * Live-read a text file from the topic's cloud sandbox via the `readLocalFile`
- * sandbox tool. There is no durable copy anywhere — a recycled sandbox (or any
- * tool failure) rejects, surfacing the sandbox-unavailable empty state.
- */
-const fetchSandboxFilePreview = async (
-  path: string,
-  topicId: string,
-): Promise<LocalFilePreview> => {
-  // `readLocalFile` defaults an omitted range to the first 200 lines — always
-  // request the whole file for previews so long files don't render truncated.
-  const result = await cloudSandboxService.callTool(
-    'readLocalFile',
-    { fullContent: true, path },
-    { topicId },
-  );
-  if (!result.success || typeof result.result?.content !== 'string')
-    throw new Error(result.error?.message || 'Failed to read sandbox file');
-
-  return {
-    content: result.result.content,
-    contentType: result.result.mimeType || 'text/plain',
-    type: 'text',
-  };
-};
 
 const ActiveFileView = memo<ActiveFileViewProps>(
   ({
@@ -419,59 +531,158 @@ const ActiveFileView = memo<ActiveFileViewProps>(
     allowExternalFilePreview,
     deviceId,
     filePath,
+    hasQueuedAction,
+    onQueueOnlineAction,
     sandboxTopicId,
+    topicId,
     workingDirectory,
   }) => {
     const { t } = useTranslation('chat');
 
     const filename = filePath.split('/').at(-1) ?? '';
     const enabled = sandboxTopicId ? true : Boolean(workingDirectory) && (!!deviceId || isDesktop);
-    const resourceScope =
-      !sandboxTopicId && !deviceId && isHtmlFile({ path: filePath }) ? 'workspace' : undefined;
-    const {
-      data: preview,
-      error,
-      isLoading,
-      isValidating,
-      mutate,
-    } = useClientDataSWR<LocalFilePreview>(
-      enabled
-        ? localFileKeys.preview({
-            allowExternalFile: allowExternalFilePreview,
-            deviceId,
-            filePath,
-            ...(resourceScope && { resourceScope }),
-            ...(sandboxTopicId && { sandboxTopicId }),
-            workingDirectory,
-          })
-        : null,
-      () =>
-        sandboxTopicId
-          ? fetchSandboxFilePreview(filePath, sandboxTopicId)
-          : projectFileService.getLocalFilePreview({
-              allowExternalFile: allowExternalFilePreview,
-              deviceId,
-              path: filePath,
-              ...(resourceScope && { resourceScope }),
-              workingDirectory,
-            }),
-      { revalidateOnFocus: false },
+    const tabId = useMemo(
+      () => createLocalFileTabId({ deviceId, filePath, sandboxTopicId, workingDirectory }),
+      [deviceId, filePath, sandboxTopicId, workingDirectory],
     );
+    const target = useMemo(
+      () => ({
+        allowExternalFile: allowExternalFilePreview,
+        deviceId,
+        filePath,
+        sandboxTopicId,
+        topicId,
+        workingDirectory,
+      }),
+      [allowExternalFilePreview, deviceId, filePath, sandboxTopicId, topicId, workingDirectory],
+    );
+    const [useFetchPreview, beginSave, refreshPreview] = useLocalFilePreviewStore((s) => [
+      s.useFetchPreview,
+      s.beginSave,
+      s.refreshPreview,
+    ]);
+    const { error, isHydrated, isLoading, isValidating } = useFetchPreview(target, enabled);
+    const preview = useLocalFilePreview(enabled ? target : undefined);
 
-    const handleSavedContent = useCallback(
-      (saved: string) => {
-        mutate((prev) => (prev && prev.type === 'text' ? { ...prev, content: saved } : prev), {
-          revalidate: false,
-        });
+    const { data: devices, isConfirmed: deviceConfirmed } = useDeviceList();
+    const device = deviceId ? devices?.find((item) => item.deviceId === deviceId) : undefined;
+    const explicitlyOpened = useExplicitLocalFileOpen(tabId);
+    const needsFreshRead = !preview || (Boolean(error) && preview.type !== 'text');
+    // The preview observes the machine passively: every wake below is asked for
+    // once, by an explicit open or a save/reload, so a tab left open while the
+    // machine goes back to sleep never re-wakes (and bills) it on its own.
+    const wake = useManagedDeviceWake(deviceId && !sandboxTopicId ? deviceId : '', {
+      autoWake: false,
+    });
+    const { retry: wakeDevice, sleeping: deviceSleeping, status: wakeStatus } = wake;
+    const openWakeTabIdRef = useRef<string>(undefined);
+    const wasDeviceOnlineRef = useRef<boolean | undefined>(device?.online);
+
+    // Opening a remote file with nothing cached wakes the machine so the file
+    // can load; a passively restored tab shows "Wake and open" instead.
+    useEffect(() => {
+      if (!deviceId || sandboxTopicId || !explicitlyOpened || !isHydrated || !needsFreshRead)
+        return;
+      if (openWakeTabIdRef.current === tabId || !deviceSleeping) return;
+      openWakeTabIdRef.current = tabId;
+      wakeDevice();
+    }, [
+      deviceId,
+      deviceSleeping,
+      explicitlyOpened,
+      isHydrated,
+      needsFreshRead,
+      sandboxTopicId,
+      tabId,
+      wakeDevice,
+    ]);
+
+    useEffect(() => {
+      const wasOnline = wasDeviceOnlineRef.current;
+      wasDeviceOnlineRef.current = device?.online;
+      if (
+        wasOnline === false &&
+        device?.online === true &&
+        !hasQueuedAction &&
+        (!preview || error)
+      ) {
+        void refreshPreview(target);
+      }
+    }, [device?.online, error, hasQueuedAction, preview, refreshPreview, target]);
+
+    const handleSaveStart = useCallback(() => beginSave(target), [beginSave, target]);
+
+    const requestDeviceOnline = useCallback(
+      (action: 'reload' | 'save'): boolean => {
+        if (!deviceId || sandboxTopicId || device?.online) return false;
+        if (
+          deviceSleeping ||
+          wakeStatus === 'waking' ||
+          wakeStatus === 'starting' ||
+          wakeStatus === 'failed'
+        ) {
+          onQueueOnlineAction({ action, deviceId, tabId, target });
+          // While another surface's wake is already in flight this joins it
+          // instead of sending a second request, while QueuedDeviceWakeRunner
+          // keeps the queued action alive across file tab switches.
+          wakeDevice();
+          return true;
+        }
+        return false;
       },
-      [mutate],
+      [
+        device?.online,
+        deviceId,
+        deviceSleeping,
+        onQueueOnlineAction,
+        sandboxTopicId,
+        tabId,
+        target,
+        wakeDevice,
+        wakeStatus,
+      ],
     );
 
-    const handleReload = useCallback(() => mutate(), [mutate]);
+    const handleReload = useCallback(() => {
+      if (requestDeviceOnline('reload')) return Promise.resolve();
+      return refreshPreview(target);
+    }, [refreshPreview, requestDeviceOnline, target]);
 
-    if (isLoading) return <Loading />;
+    // The persisted preview is still being read: paint nothing rather than a
+    // spinner that the cached text replaces a few frames later.
+    if (isLoading && wakeStatus !== 'waking' && !deviceSleeping) {
+      return isHydrated ? <Loading /> : null;
+    }
 
-    if (error || !preview) {
+    // Text previews are persisted (stale-while-revalidate): a transiently failed
+    // background refresh keeps the cached text, while a deleted / denied file
+    // evicts it in the store (so `preview` is gone). Any other preview type surfaces the error
+    // (a deleted file / disconnected device), and so does a sandbox — a recycled
+    // sandbox has no file left to show.
+    if (!preview || (error && (sandboxTopicId || preview.type !== 'text'))) {
+      const reason = resolveLocalFileUnavailableReason({
+        device,
+        deviceConfirmed,
+        deviceId,
+        sandboxTopicId,
+        wake,
+      });
+
+      if (reason === 'checking') return <Loading />;
+
+      if (reason !== 'error' && reason !== 'sandbox-unavailable') {
+        return (
+          <Center height={'100%'} padding={24} width={'100%'}>
+            <ManagedDeviceWakeEmptyState
+              deviceName={wake.deviceName}
+              kind={reason}
+              surface={'localFile'}
+              onRetry={wakeDevice}
+            />
+          </Center>
+        );
+      }
+
       return (
         <Center height={'100%'} width={'100%'}>
           <Empty
@@ -487,6 +698,18 @@ const ActiveFileView = memo<ActiveFileViewProps>(
 
     if (preview.type === 'image') {
       return <ImagePreview blob={preview.blob} filename={filename} />;
+    }
+
+    if (preview.type === 'video') {
+      return (
+        <VideoPreview
+          allowExternalFile={allowExternalFilePreview}
+          filePath={filePath}
+          key={filePath}
+          revision={preview.revision}
+          workingDirectory={workingDirectory}
+        />
+      );
     }
 
     if (preview.type === 'document') {
@@ -509,9 +732,11 @@ const ActiveFileView = memo<ActiveFileViewProps>(
 
     if (preview.type !== 'text') {
       return (
-        <Center height={'100%'} width={'100%'}>
-          <Empty description={t('workingPanel.localFile.binary')} />
-        </Center>
+        <UnsupportedPreview
+          filePath={filePath}
+          isLocalFile={!sandboxTopicId && !deviceId && isDesktop}
+          oversized={preview.type === 'binary' && preview.oversized}
+        />
       );
     }
 
@@ -529,12 +754,15 @@ const ActiveFileView = memo<ActiveFileViewProps>(
         // device over RPC (writeProjectFile) just as local files go through IPC.
         // Sandbox files stay read-only — there is no write-back transport.
         readOnly={!!sandboxTopicId}
-        reloading={isValidating}
+        reloading={isValidating || wakeStatus === 'waking'}
         resourceBaseUrl={preview.resourceBaseUrl}
         sandboxTopicId={sandboxTopicId}
+        topicId={topicId}
+        wakingForAction={hasQueuedAction && !device?.online}
         workingDirectory={workingDirectory}
         onReload={handleReload}
-        onSaved={handleSavedContent}
+        onRequestDeviceOnline={requestDeviceOnline}
+        onSaveStart={handleSaveStart}
       />
     );
   },
@@ -545,10 +773,157 @@ ActiveFileView.displayName = 'ActiveFileView';
 // ============== Body ==============
 
 const Body = memo(() => {
+  const { t } = useTranslation('chat');
+  const inRouter = useInRouterContext();
+  const navigateRef = useRef<(path: string) => void>((path) => {
+    window.location.assign(path);
+  });
+  const handleNavigate = useCallback((path: string) => navigateRef.current(path), []);
+  const allOpenLocalFiles = useChatStore((s) => s.openLocalFiles);
   const openLocalFiles = useChatStore(chatPortalSelectors.openLocalFiles);
   const activeFile = useChatStore(chatPortalSelectors.currentLocalFile);
   const activeTopicId = useChatStore((s) => s.activeTopicId);
   const clearPortalStack = useChatStore((s) => s.clearPortalStack);
+  const saveLocalFile = useChatStore((s) => s.saveLocalFile);
+  const setLocalFileBuffer = useChatStore((s) => s.setLocalFileBuffer);
+  const [beginSave, refreshPreview] = useLocalFilePreviewStore((s) => [
+    s.beginSave,
+    s.refreshPreview,
+  ]);
+
+  const [queuedActions, setQueuedActions] = useState<Record<string, QueuedLocalFileOnlineEntry>>(
+    {},
+  );
+  const queuedActionsRef = useRef(queuedActions);
+  queuedActionsRef.current = queuedActions;
+
+  useEffect(() => {
+    if (!allOpenLocalFiles) return;
+    const openTabIds = new Set(allOpenLocalFiles.map(getLocalFileTabId));
+    setQueuedActions((prev) => {
+      let changed = false;
+      const next: Record<string, QueuedLocalFileOnlineEntry> = {};
+      for (const [tabId, entry] of Object.entries(prev)) {
+        if (openTabIds.has(tabId)) {
+          next[tabId] = entry;
+        } else {
+          changed = true;
+        }
+      }
+      if (changed) queuedActionsRef.current = next;
+      return changed ? next : prev;
+    });
+  }, [allOpenLocalFiles]);
+
+  const enqueueOnlineAction = useCallback(
+    ({
+      action,
+      deviceId,
+      tabId,
+      target,
+    }: {
+      action: 'reload' | 'save';
+      deviceId: string;
+      tabId: string;
+      target: LocalFilePreviewTarget;
+    }) => {
+      setQueuedActions((prev) => {
+        const existing = prev[tabId];
+        const next = {
+          ...prev,
+          [tabId]: {
+            deviceId,
+            reload: existing?.reload || action === 'reload',
+            save: existing?.save || action === 'save',
+            tabId,
+            target,
+          },
+        };
+        queuedActionsRef.current = next;
+        return next;
+      });
+    },
+    [],
+  );
+
+  const claimQueuedDeviceEntries = useCallback((targetDeviceId: string) => {
+    const claimed: QueuedLocalFileOnlineEntry[] = [];
+    const remaining: Record<string, QueuedLocalFileOnlineEntry> = {};
+    for (const [tabId, entry] of Object.entries(queuedActionsRef.current)) {
+      if (entry.deviceId === targetDeviceId) {
+        claimed.push(entry);
+      } else {
+        remaining[tabId] = entry;
+      }
+    }
+    if (claimed.length > 0) {
+      queuedActionsRef.current = remaining;
+      setQueuedActions(remaining);
+    }
+    return claimed;
+  }, []);
+
+  const handleQueuedDeviceOnline = useCallback(
+    (onlineDeviceId: string) => {
+      const claimed = claimQueuedDeviceEntries(onlineDeviceId);
+      for (const entry of claimed) {
+        if (entry.save) {
+          void (async () => {
+            try {
+              const commitSaved = beginSave(entry.target);
+              const saved = await saveLocalFile({
+                deviceId: entry.target.deviceId,
+                filePath: entry.target.filePath,
+                workingDirectory: entry.target.workingDirectory,
+              });
+              if (saved !== undefined) {
+                commitSaved(saved);
+                setLocalFileBuffer(entry.tabId, undefined);
+              }
+            } catch (error) {
+              console.error('[LocalFile] Failed to save queued file after device wake:', error);
+              toast.error(
+                error instanceof Error && error.message
+                  ? error.message
+                  : t('workingPanel.localFile.error'),
+              );
+            } finally {
+              if (entry.reload) {
+                void refreshPreview(entry.target);
+              }
+            }
+          })();
+        } else if (entry.reload) {
+          void refreshPreview(entry.target);
+        }
+      }
+    },
+    [beginSave, claimQueuedDeviceEntries, refreshPreview, saveLocalFile, setLocalFileBuffer, t],
+  );
+
+  const handleQueuedDeviceWakeFailed = useCallback(
+    (failedDeviceId: string, status: 'failed' | 'starting', refusal?: ManagedDeviceWakeRefusal) => {
+      const claimed = claimQueuedDeviceEntries(failedDeviceId);
+      if (claimed.length === 0) return;
+
+      if (status === 'starting') {
+        toast.warning(t('workingPanel.localFile.cloudWakeSlow.title'));
+        return;
+      }
+
+      showManagedDeviceWakeRefusal(refusal, t, handleNavigate);
+    },
+    [claimQueuedDeviceEntries, handleNavigate, t],
+  );
+
+  const queuedDeviceIds = useMemo(
+    () => Array.from(new Set(Object.values(queuedActions).map((item) => item.deviceId))),
+    [queuedActions],
+  );
+  const activeTabId = useMemo(
+    () => (activeFile ? getLocalFileTabId(activeFile) : undefined),
+    [activeFile],
+  );
 
   useEffect(() => {
     if (openLocalFiles.length > 0 && activeFile) return;
@@ -556,18 +931,39 @@ const Body = memo(() => {
     clearPortalStack();
   }, [activeFile, clearPortalStack, openLocalFiles.length]);
 
+  const { reportActivity } = useManagedDeviceActivity(activeFile?.deviceId);
+
   if (openLocalFiles.length === 0) return null;
   if (!activeFile) return null;
 
   return (
-    <Flexbox flex={1} height={'100%'} style={{ minHeight: 0, overflow: 'hidden' }}>
+    <Flexbox
+      flex={1}
+      height={'100%'}
+      style={{ minHeight: 0, overflow: 'hidden' }}
+      onKeyDownCapture={reportActivity}
+      onPointerDownCapture={reportActivity}
+      onWheelCapture={reportActivity}
+    >
+      {inRouter && <RouterNavigateSync onNavigateRef={navigateRef} />}
+      {queuedDeviceIds.map((queuedDeviceId) => (
+        <QueuedDeviceWakeRunner
+          deviceId={queuedDeviceId}
+          key={queuedDeviceId}
+          onOnline={handleQueuedDeviceOnline}
+          onWakeFailed={handleQueuedDeviceWakeFailed}
+        />
+      ))}
       <ActiveFileView
         activeTopicId={activeTopicId}
         allowExternalFilePreview={activeFile.allowExternalFilePreview}
         deviceId={activeFile.deviceId}
         filePath={activeFile.filePath}
+        hasQueuedAction={Boolean(activeTabId && queuedActions[activeTabId])}
         sandboxTopicId={activeFile.sandboxTopicId}
+        topicId={activeFile.topicId}
         workingDirectory={activeFile.workingDirectory}
+        onQueueOnlineAction={enqueueOnlineAction}
       />
     </Flexbox>
   );

@@ -1,247 +1,262 @@
-import { type CallLLMPayload, stripAssistantReasoningForReplay } from '@lobechat/agent-runtime';
-import { BRANDING_PROVIDER } from '@lobechat/business-const';
 import {
-  applyModelExtendParams,
-  isDeepSeekThinkingEligibleModel,
-  isDeepSeekV4FamilyModel,
-  isKimiAlwaysPreserveThinkingModel,
-  type ModelExtendParams,
-  resolveEffectiveReasoningChatConfig,
-} from '@lobechat/model-runtime';
-import type { LobeAgentChatConfig, UIChatMessage } from '@lobechat/types';
+  type AgentWorldSnapshot,
+  type CallLLMPayload,
+  stripAssistantReasoningForReplay,
+} from '@lobechat/agent-runtime';
+import { getSlicedMessages } from '@lobechat/context-engine';
 import {
-  type AiModelReasoningConfig,
-  type ExtendParamsType,
-  MODEL_REASONING_EXTEND_PARAMS,
-  ModelProvider,
-} from 'model-bank';
+  createFrozenModelParamsProviders,
+  type ResolvedModelExtendParamList,
+  type ResolvedModelParams,
+  resolveHistoryCount,
+  resolveModelExtendParamList,
+  resolveModelParams,
+} from '@lobechat/mecha';
+import type { UIChatMessage } from '@lobechat/types';
+import { type LobeDefaultAiModelListItem, ModelProvider } from 'model-bank';
 
-import { AiModelModel } from '@/database/models/aiModel';
+import { loadModels } from '@/business/client/model-bank/loadModels';
+import { resolveExecutionModelId } from '@/business/server/resolveExecutionModel';
+import type { AiModelModel } from '@/database/models/aiModel';
+import {
+  createServerModelParamsProviders,
+  toUserModelRowFacts,
+} from '@/server/modules/Mecha/ModelParams/providers';
 
 import type { RuntimeExecutorContext } from '../context';
-import { log } from '../executorHelpers';
 
 interface ResolveServerCallLlmContextHintsInput {
   ctx: RuntimeExecutorContext;
   llmPayload: CallLLMPayload;
   model: string;
   provider: string;
+  topicId?: string;
+  trigger?: string;
+  userAgent?: string;
+  world?: AgentWorldSnapshot;
 }
 
-export interface ServerCallLlmContextHints {
-  capabilities: {
-    isCanUseAudio: (model: string, provider: string) => boolean;
-    isCanUseFC: (model: string, provider: string) => boolean;
-    isCanUseVideo: (model: string, provider: string) => boolean;
-    isCanUseVision: (model: string, provider: string) => boolean;
-  };
+export interface ServerCallLlmContextHints extends Pick<
+  ResolvedModelParams,
+  | 'capabilities'
+  | 'enableAgentMode'
+  | 'historyCount'
+  | 'modelDisplayName'
+  | 'modelKnowledgeCutoff'
+  | 'preserveThinkingForPayload'
+  | 'resolvedExtendParams'
+  | 'shouldReplayAssistantReasoning'
+  | 'stream'
+> {
+  /** Concrete model id when the requested model resolves to another model at execution time. */
+  executionModel?: string;
   messagesForContext: UIChatMessage[];
-  modelDisplayName?: string;
-  modelKnowledgeCutoff?: string;
-  preserveThinkingForPayload?: boolean;
-  resolvedExtendParams?: ModelExtendParams & { enabledSearch?: boolean };
-  shouldReplayAssistantReasoning: boolean;
 }
 
+export type ResolvedModelExtendParams = ResolvedModelExtendParamList;
+
+/**
+ * Which extend params a model can consume for this user. Shared by the
+ * per-attempt LLM hints and the topic-creation reasoning snapshot
+ * (`turnSetup`), so both agree on whether a model is governed by the
+ * reasoning extend-params family.
+ */
+export const resolveModelExtendParamsForUser = async ({
+  aiModelModel,
+  builtinModels: preloadedModels,
+  model,
+  provider,
+}: {
+  aiModelModel: AiModelModel | undefined;
+  /** Already-loaded model bank; callers on a hot path pass it to avoid a second load. */
+  builtinModels?: LobeDefaultAiModelListItem[];
+  model: string;
+  provider: string;
+}): Promise<ResolvedModelExtendParams> => {
+  const builtinModels = preloadedModels ?? (await loadModels());
+  const cards = createServerModelParamsProviders({ builtinModels });
+  return resolveModelExtendParamList(
+    { model, provider },
+    aiModelModel
+      ? {
+          ...cards,
+          getUserModelRow: async (m, p) => {
+            const row = await aiModelModel.findByIdAndProvider(m, p);
+            return row ? toUserModelRowFacts(row) : null;
+          },
+        }
+      : cards,
+  );
+};
+
+/**
+ * The model-parameter facts of one LLM attempt. The rules live in
+ * `@lobechat/mecha`; this adapter only supplies the server's lookups and the
+ * run's frozen snapshots (media capabilities, search decision).
+ */
 export const resolveServerCallLlmContextHints = async ({
   ctx,
   llmPayload,
   model,
   provider,
+  topicId,
+  trigger,
+  userAgent,
+  world,
 }: ResolveServerCallLlmContextHintsInput): Promise<ServerCallLlmContextHints> => {
-  const agentConfig = ctx.agentConfig;
-  const { loadModels } = await import('@/business/client/model-bank/loadModels');
-  const builtinModels = await loadModels();
+  const agentConfig = world?.agent;
+  const snapshot = ctx.modelRuntimeConfig;
+  const messages = llmPayload.messages as UIChatMessage[];
+  const resolvedTopicId = topicId ?? ctx.topicId;
+  // Pass only messages inside the active history window so trimmed older
+  // attachments cannot influence execution-model routing or overwrite sticky state.
+  const visibleMessages = getSlicedMessages(messages, {
+    enableHistoryCount: agentConfig?.chatConfig?.enableHistoryCount ?? undefined,
+    historyCount: resolveHistoryCount(agentConfig?.chatConfig?.historyCount),
+  });
 
-  const preserveThinkingConfigured =
-    typeof agentConfig?.chatConfig?.preserveThinking === 'boolean'
-      ? agentConfig.chatConfig.preserveThinking
+  // Virtual or alias model ids can map to a concrete target model at execution time.
+  // Resolve the concrete target before computing model parameters and reasoning replay
+  // policies so those match the target model while the request keeps the requested id.
+  const executionModel =
+    (await resolveExecutionModelId({
+      messages: visibleMessages,
+      model,
+      provider,
+      topicId: resolvedTopicId,
+      trigger,
+      userAgent,
+      userId: ctx.userId,
+      workspaceId: ctx.workspaceId,
+    }).catch((error) => {
+      console.error('[serverCallLlmContextHints] Failed to resolve execution model:', error);
+      return model;
+    })) || model;
+  const isRemappedModel = executionModel !== model;
+
+  // The run froze its model facts when the operation was created. Reuse them
+  // for the model they were read for: the bank, the user's model row and the
+  // reasoning config are then read zero times per step, and a card or effort
+  // the user edits mid-run cannot change the payload between two steps. An
+  // attempt on another model (a compression model or remapped target), or an
+  // operation created before the snapshot existed, resolves live.
+  const frozenFacts =
+    snapshot?.modelFacts?.model === executionModel && snapshot.modelFacts.provider === provider
+      ? snapshot.modelFacts
       : undefined;
-  const preserveThinkingRequested = preserveThinkingConfigured === true;
 
-  const readExtendParams = (
-    card: (typeof builtinModels)[number] | undefined,
-  ): string[] | undefined =>
-    card &&
-    'settings' in card &&
-    card.settings &&
-    typeof card.settings === 'object' &&
-    'extendParams' in card.settings
-      ? (card.settings as { extendParams?: string[] }).extendParams
-      : undefined;
-
-  const modelCard = builtinModels.find(
-    (item) =>
-      item.providerId === provider && (item.id === model || item.config?.deploymentName === model),
+  const builtinModels = frozenFacts ? undefined : await loadModels();
+  const resolved = await resolveModelParams(
+    {
+      agent: {
+        chatConfig: agentConfig?.chatConfig,
+        id: agentConfig?.id,
+        preserveThinkingOverride: agentConfig?.preserveThinkingOverride,
+        subAgentChatConfigOverride: agentConfig?.subAgentChatConfigOverride,
+      },
+      // Tool discovery is fixed for the operation; keep native inputs on the
+      // same snapshot across retries, settings edits and worker invocations.
+      mediaCapabilities:
+        frozenFacts?.mediaCapabilities ??
+        (snapshot?.model === executionModel && snapshot.provider === provider
+          ? snapshot.mediaCapabilities
+          : undefined),
+      model: executionModel,
+      provider,
+      searchDecision: world?.searchDecision,
+      topicId: resolvedTopicId,
+    },
+    frozenFacts
+      ? createFrozenModelParamsProviders(frozenFacts)
+      : isRemappedModel
+        ? // A remapped target resolves from the model bank defaults rather than
+          // inheriting unrelated per-model user overrides for the hidden target.
+          createServerModelParamsProviders({
+            builtinModels: builtinModels!,
+          })
+        : createServerModelParamsProviders({
+            builtinModels: builtinModels!,
+            serverDB: ctx.serverDB,
+            userId: ctx.userId,
+            workspaceId: ctx.workspaceId,
+          }),
   );
-  const canonicalModelCard = builtinModels.find(
-    (item) => item.id === model || item.config?.deploymentName === model,
-  );
-  const modelKnowledgeCutoff =
-    modelCard?.knowledgeCutoff ??
-    (provider === ModelProvider.LobeHub ? canonicalModelCard?.knowledgeCutoff : undefined);
-  let modelDisplayName =
-    modelCard?.displayName ??
-    (provider === ModelProvider.LobeHub ? canonicalModelCard?.displayName : undefined);
 
-  const aiModelModel =
-    ctx.serverDB && ctx.userId
-      ? new AiModelModel(ctx.serverDB, ctx.userId, ctx.workspaceId)
-      : undefined;
-
-  // The user's own AI model row serves two purposes: custom/remote models miss
-  // both bundled cards entirely (displayName + extendParams live only on the
-  // row), and builtin models may carry user-edited `settings.extendParams`
-  // from a provider-settings edit, which the client honors by merging user
-  // settings over the card. One indexed read per attempt.
-  let userModelRow: Awaited<ReturnType<AiModelModel['findByIdAndProvider']>> | undefined;
-  if (aiModelModel) {
-    try {
-      userModelRow = await aiModelModel.findByIdAndProvider(model, provider);
-    } catch (error) {
-      log('Failed to resolve user model row for %s: %O', model, error);
-    }
-  }
-  // User-set displayName wins, matching the client list merge
-  modelDisplayName = userModelRow?.displayName ?? modelDisplayName;
-
-  // User-edited settings win over the bundled card, matching the client's
-  // `getEnabledModels` settings merge (arrays replace wholesale there, so an
-  // explicit empty array is an opt-out from the card's params, not a miss —
-  // only a row without `extendParams` falls back to the cards).
-  let modelExtendParams: string[] | undefined = userModelRow?.settings?.extendParams ?? undefined;
-
-  if (modelExtendParams === undefined) {
-    modelExtendParams = readExtendParams(modelCard);
-
-    // Aggregation providers (e.g. `lobehub`) may serve a model without copying
-    // its origin `settings.extendParams`. Fall back to the canonical model card
-    // (matched by id across any provider) so reasoning/thinking params like
-    // `thinkingLevel` still reach the model. Mirrors the client-side
-    // `transformToAiModelList` re-namespacing behavior.
-    if (!modelExtendParams || modelExtendParams.length === 0) {
-      modelExtendParams = readExtendParams(canonicalModelCard);
-    }
-  }
-
-  // Reasoning fields (effort family + reasoningMode) are user-level
-  // model-instance settings (personal scope, cross-workspace): same-named
-  // agent chatConfig values are ignored and the saved per-model config applies
-  // instead — except explicit sub-agent overrides, which stay honored.
-  // Only read the saved config when the model can actually consume it
-  // (applyModelExtendParams ignores it otherwise) — this runs on every server
-  // LLM attempt, so non-reasoning models must not pay the extra DB read.
-  const modelHasReasoningExtendParams = (modelExtendParams ?? []).some((param) =>
-    (MODEL_REASONING_EXTEND_PARAMS as readonly string[]).includes(param),
-  );
-  let modelReasoningConfig: AiModelReasoningConfig | undefined;
-  if (aiModelModel && modelHasReasoningExtendParams) {
-    try {
-      modelReasoningConfig = await aiModelModel.getModelReasoningConfig(model, provider);
-    } catch (error) {
-      log('Failed to resolve model reasoning config for %s: %O', model, error);
-    }
-  }
-
-  const agentChatConfig: LobeAgentChatConfig | undefined = agentConfig?.chatConfig;
-  const subAgentChatConfigOverride: Partial<LobeAgentChatConfig> | undefined =
-    agentConfig?.subAgentChatConfigOverride ?? undefined;
-  const effectiveChatConfig =
-    agentChatConfig || modelReasoningConfig || subAgentChatConfigOverride
-      ? resolveEffectiveReasoningChatConfig({
-          agentChatConfig: agentChatConfig ?? {},
-          modelReasoningConfig,
-          subAgentReasoningOverrides: subAgentChatConfigOverride,
-        })
-      : undefined;
-
-  const modelSupportsPreserveThinkingFromCard =
-    Array.isArray(modelExtendParams) && modelExtendParams.includes('preserveThinking');
-  // Kimi K2.7+ Code has preserved thinking always active and cannot opt out.
-  const kimiForcesPreserveThinking =
-    (provider === 'moonshot' || provider === BRANDING_PROVIDER) &&
-    isKimiAlwaysPreserveThinkingModel(model);
-  // DeepSeek V4 / reasoner thinking models MUST replay the real assistant
-  // reasoning in history — this is mandatory, not opt-in. Their
-  // Anthropic-compatible API rejects an assistant tool-call turn whose
-  // thinking block is missing (HTTP 400), so stripping reasoning leaves the
-  // payload builder no choice but to emit a whitespace-only placeholder
-  // thinking block. Under large agentic context that degenerate history makes
-  // the model emit its final answer *inside* the thinking block with empty
-  // visible text (controlled replay: ~30% answer-in-thinking with the
-  // placeholder vs ~2.5% when the genuine reasoning is replayed). The only
-  // opt-out is a V4 model whose thinking the user explicitly disabled via
-  // `deepseekV4ReasoningEffort` / `deepseekV4GAReasoningEffort` `'none'`.
-  // Those flags are V4-specific and may linger on an agent after switching
-  // models, so they must NOT suppress replay for `deepseek-reasoner`, which
-  // is thinking-only and always forces reasoning history in the payload
-  // builder — suppressing it there would reintroduce the 400/answer-hidden
-  // behavior.
-  const deepseekV4ThinkingDisabled =
-    isDeepSeekV4FamilyModel(model) &&
-    (effectiveChatConfig?.deepseekV4GAReasoningEffort === 'none' ||
-      effectiveChatConfig?.deepseekV4ReasoningEffort === 'none');
-  const deepseekForcesPreserveThinking =
-    isDeepSeekThinkingEligibleModel(model) && !deepseekV4ThinkingDisabled;
-  const modelForcesPreserveThinking = kimiForcesPreserveThinking || deepseekForcesPreserveThinking;
-  const providerSupportsPreserveThinkingFallback =
-    provider === 'qwen' || provider === 'zhipu' || provider === 'moonshot';
-  const modelSupportsPreserveThinking =
-    modelForcesPreserveThinking ||
-    modelSupportsPreserveThinkingFromCard ||
-    (!modelCard && providerSupportsPreserveThinkingFallback);
-
-  const shouldReplayAssistantReasoning =
-    (modelForcesPreserveThinking || preserveThinkingRequested) && modelSupportsPreserveThinking;
-  const preserveThinkingForPayload = modelForcesPreserveThinking
-    ? true
-    : modelSupportsPreserveThinking && typeof preserveThinkingConfigured === 'boolean'
-      ? preserveThinkingConfigured
-      : undefined;
-
-  const resolvedModelExtendParams = effectiveChatConfig
-    ? applyModelExtendParams({
-        chatConfig: effectiveChatConfig,
-        extendParams: modelExtendParams as ExtendParamsType[] | undefined,
-        model,
-      })
+  // Keep the requested model's identity in system prompt metadata when remapped
+  // using the same user-row -> provider-card -> canonical-card precedence as
+  // `resolveModelParams`, while forwarding capability queries to the concrete model.
+  const requestedIdentity = isRemappedModel
+    ? await resolveModelExtendParamList(
+        { model, provider },
+        snapshot?.modelFacts?.model === model && snapshot.modelFacts.provider === provider
+          ? createFrozenModelParamsProviders(snapshot.modelFacts)
+          : createServerModelParamsProviders({
+              builtinModels: builtinModels ?? (await loadModels()),
+              serverDB: ctx.serverDB,
+              userId: ctx.userId,
+              workspaceId: ctx.workspaceId,
+            }),
+      )
     : undefined;
-  const searchDecision = ctx.searchDecision;
-  const enabledSearch =
-    searchDecision?.enabledSearch && searchDecision.useModelSearch ? true : undefined;
-  const resolvedExtendParams =
-    resolvedModelExtendParams || enabledSearch
-      ? {
-          ...resolvedModelExtendParams,
-          ...(enabledSearch && { enabledSearch }),
-        }
-      : undefined;
+  const requestedDisplayName =
+    requestedIdentity?.userModelRow?.displayName ??
+    requestedIdentity?.modelCard?.displayName ??
+    (provider === ModelProvider.LobeHub
+      ? requestedIdentity?.canonicalModelCard?.displayName
+      : undefined) ??
+    undefined;
+  const requestedKnowledgeCutoff =
+    requestedIdentity?.modelCard?.knowledgeCutoff ??
+    (provider === ModelProvider.LobeHub
+      ? requestedIdentity?.canonicalModelCard?.knowledgeCutoff
+      : undefined) ??
+    undefined;
 
-  const messagesForContext = shouldReplayAssistantReasoning
-    ? (llmPayload.messages as UIChatMessage[])
-    : stripAssistantReasoningForReplay(llmPayload.messages as UIChatMessage[]);
+  const remapModelArg = (targetModel: string, targetProvider: string) =>
+    isRemappedModel && targetModel === model && targetProvider === provider
+      ? executionModel
+      : targetModel;
 
-  const findModelInfo = (targetModel: string, targetProvider: string) =>
-    builtinModels.find((item) => item.id === targetModel && item.providerId === targetProvider) ??
-    builtinModels.find((item) => item.id === targetModel);
+  const capabilities = isRemappedModel
+    ? {
+        isCanUseAudio: (targetModel: string, targetProvider: string) =>
+          resolved.capabilities.isCanUseAudio(
+            remapModelArg(targetModel, targetProvider),
+            targetProvider,
+          ),
+        isCanUseFC: (targetModel: string, targetProvider: string) =>
+          resolved.capabilities.isCanUseFC(
+            remapModelArg(targetModel, targetProvider),
+            targetProvider,
+          ),
+        isCanUseVideo: (targetModel: string, targetProvider: string) =>
+          resolved.capabilities.isCanUseVideo(
+            remapModelArg(targetModel, targetProvider),
+            targetProvider,
+          ),
+        isCanUseVision: (targetModel: string, targetProvider: string) =>
+          resolved.capabilities.isCanUseVision(
+            remapModelArg(targetModel, targetProvider),
+            targetProvider,
+          ),
+      }
+    : resolved.capabilities;
 
   return {
-    capabilities: {
-      isCanUseAudio: (targetModel, targetProvider) =>
-        findModelInfo(targetModel, targetProvider)?.abilities?.audio ?? false,
-      isCanUseFC: (targetModel, targetProvider) =>
-        builtinModels.find((item) => item.id === targetModel && item.providerId === targetProvider)
-          ?.abilities?.functionCall ?? true,
-      isCanUseVideo: (targetModel, targetProvider) =>
-        findModelInfo(targetModel, targetProvider)?.abilities?.video ?? false,
-      isCanUseVision: (targetModel, targetProvider) =>
-        findModelInfo(targetModel, targetProvider)?.abilities?.vision ?? false,
-    },
-    messagesForContext,
-    modelDisplayName,
-    modelKnowledgeCutoff,
-    preserveThinkingForPayload,
-    resolvedExtendParams,
-    shouldReplayAssistantReasoning,
+    capabilities,
+    enableAgentMode: resolved.enableAgentMode,
+    ...(isRemappedModel && { executionModel }),
+    historyCount: resolved.historyCount,
+    messagesForContext: resolved.shouldReplayAssistantReasoning
+      ? messages
+      : stripAssistantReasoningForReplay(messages),
+    modelDisplayName: isRemappedModel ? requestedDisplayName : resolved.modelDisplayName,
+    modelKnowledgeCutoff: isRemappedModel
+      ? requestedKnowledgeCutoff
+      : resolved.modelKnowledgeCutoff,
+    preserveThinkingForPayload: resolved.preserveThinkingForPayload,
+    resolvedExtendParams: resolved.resolvedExtendParams,
+    shouldReplayAssistantReasoning: resolved.shouldReplayAssistantReasoning,
+    stream: resolved.stream,
   };
 };

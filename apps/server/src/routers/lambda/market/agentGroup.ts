@@ -10,8 +10,13 @@ import { authedProcedure, router } from '@/libs/trpc/lambda';
 import { marketSDK, marketUserInfo, serverDatabase } from '@/libs/trpc/lambda/middleware';
 import { type TrustedClientUserInfo } from '@/libs/trusted-client';
 import { generateTrustedClientToken } from '@/libs/trusted-client';
+import { getMarketPublicBaseUrl, getMarketServerBaseUrl } from '@/server/services/market/baseUrl';
 
-const MARKET_BASE_URL = process.env.MARKET_BASE_URL || 'https://market.lobehub.com';
+import { mapMarketError } from './marketError';
+import { marketPathParam } from './pathParam';
+
+/** Public origin, kept for the Market OIDC userinfo request, which belongs to sign-in. */
+const MARKET_BASE_URL = getMarketPublicBaseUrl();
 
 interface MarketUserInfo {
   accountId: number;
@@ -139,7 +144,7 @@ const memberAgentSchema = z.object({
   config: z.record(z.string(), z.any()),
   description: z.string(),
   displayOrder: z.number().optional(),
-  identifier: z.string(),
+  identifier: marketPathParam,
   name: z.string(),
   role: z.enum(['supervisor', 'participant']),
   url: z.string(),
@@ -161,7 +166,7 @@ const publishOrCreateGroupSchema = z.object({
     })
     .optional(),
   description: z.string(),
-  identifier: z.string().nullish(), // Allow null or undefined
+  identifier: marketPathParam.nullish(), // Allow null or undefined
   memberAgents: z.array(memberAgentSchema),
   name: z.string(),
   visibility: z.enum(['public', 'private', 'internal']).optional(),
@@ -172,7 +177,7 @@ export const agentGroupRouter = router({
    * Check if current user owns the specified group
    */
   checkOwnership: agentGroupProcedure
-    .input(z.object({ actAs: z.number().int().positive().optional(), identifier: z.string() }))
+    .input(z.object({ actAs: z.number().int().positive().optional(), identifier: marketPathParam }))
     .query(async ({ input, ctx }) => {
       log('checkOwnership input: %O', input);
 
@@ -230,60 +235,20 @@ export const agentGroupRouter = router({
     }),
 
   /**
-   * Deprecate agent group
-   * POST /market/agent-group/:identifier/deprecate
+   * Deprecate agent group (permanently hide, cannot be republished)
+   * POST /api/v1/agent-groups/modify with { identifier, status: 'deprecated' }
    */
   deprecateAgentGroup: agentGroupWriteProcedure
-    .input(z.object({ identifier: z.string() }))
+    .input(z.object({ identifier: marketPathParam }))
     .mutation(async ({ input, ctx }) => {
       log('deprecateAgentGroup input: %O', input);
 
       try {
-        const deprecateUrl = `${MARKET_BASE_URL}/api/v1/agent-groups/${input.identifier}/deprecate`;
-
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-
-        const userInfo = ctx.marketUserInfo as TrustedClientUserInfo | undefined;
-        const accessToken = (ctx as { marketOidcAccessToken?: string }).marketOidcAccessToken;
-
-        if (userInfo) {
-          const trustedClientToken = generateTrustedClientToken(userInfo);
-          if (trustedClientToken) {
-            headers['x-lobe-trust-token'] = trustedClientToken;
-          }
-        }
-
-        if (!headers['x-lobe-trust-token'] && accessToken) {
-          headers['Authorization'] = `Bearer ${accessToken}`;
-        }
-
-        const response = await fetch(deprecateUrl, {
-          headers,
-          method: 'POST',
-        });
-
-        if (!response.ok) {
-          const errorText = await response.text();
-          log(
-            'Deprecate agent group failed: %s %s - %s',
-            response.status,
-            response.statusText,
-            errorText,
-          );
-          throw new Error(`Failed to deprecate agent group: ${response.statusText}`);
-        }
-
-        log('Deprecate agent group success');
-        return { success: true };
+        const response = await ctx.marketSDK.agentGroups.deprecate(input.identifier);
+        return response ?? { success: true };
       } catch (error) {
         log('Error deprecating agent group: %O', error);
-        throw new TRPCError({
-          cause: error,
-          code: 'INTERNAL_SERVER_ERROR',
-          message: error instanceof Error ? error.message : 'Failed to deprecate agent group',
-        });
+        throw mapMarketError(error, 'Failed to deprecate agent group');
       }
     }),
 
@@ -295,9 +260,9 @@ export const agentGroupRouter = router({
     .input(
       z.object({
         actAs: z.number().int().positive().optional(),
-        identifier: z.string(),
+        identifier: marketPathParam,
         name: z.string().optional(),
-        sourceIdentifier: z.string(),
+        sourceIdentifier: marketPathParam,
         status: z.enum(['published', 'unpublished', 'archived', 'deprecated']).optional(),
         versionNumber: z.number().optional(),
         visibility: z.enum(['public', 'private', 'internal']).optional(),
@@ -308,7 +273,7 @@ export const agentGroupRouter = router({
 
       try {
         // Call Market API directly to fork agent group
-        const forkUrl = `${MARKET_BASE_URL}/api/v1/agent-groups/${input.sourceIdentifier}/fork`;
+        const forkUrl = `${getMarketServerBaseUrl()}/api/v1/agent-groups/${encodeURIComponent(input.sourceIdentifier)}/fork`;
 
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -374,7 +339,7 @@ export const agentGroupRouter = router({
    * GET /market/agent-group/:identifier
    */
   getAgentGroupDetail: agentGroupProcedure
-    .input(z.object({ identifier: z.string() }))
+    .input(z.object({ identifier: marketPathParam }))
     .query(async ({ input, ctx }) => {
       log('getAgentGroupDetail input: %O', input);
 
@@ -396,12 +361,12 @@ export const agentGroupRouter = router({
    * GET /market/agent-group/:identifier/fork-source
    */
   getAgentGroupForkSource: agentGroupProcedure
-    .input(z.object({ identifier: z.string() }))
+    .input(z.object({ identifier: marketPathParam }))
     .query(async ({ input, ctx }) => {
       log('getAgentGroupForkSource input: %O', input);
 
       try {
-        const forkSourceUrl = `${MARKET_BASE_URL}/api/v1/agent-groups/${input.identifier}/fork-source`;
+        const forkSourceUrl = `${getMarketServerBaseUrl()}/api/v1/agent-groups/${encodeURIComponent(input.identifier)}/fork-source`;
 
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -454,12 +419,12 @@ export const agentGroupRouter = router({
    * GET /market/agent-group/:identifier/forks
    */
   getAgentGroupForks: agentGroupProcedure
-    .input(z.object({ identifier: z.string() }))
+    .input(z.object({ identifier: marketPathParam }))
     .query(async ({ input, ctx }) => {
       log('getAgentGroupForks input: %O', input);
 
       try {
-        const forksUrl = `${MARKET_BASE_URL}/api/v1/agent-groups/${input.identifier}/forks`;
+        const forksUrl = `${getMarketServerBaseUrl()}/api/v1/agent-groups/${encodeURIComponent(input.identifier)}/forks`;
 
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -542,7 +507,7 @@ export const agentGroupRouter = router({
         if (input.status) params.append('status', input.status);
         if (input.visibility) params.append('visibility', input.visibility);
 
-        const listUrl = `${MARKET_BASE_URL}/api/v1/agent-groups/list?${params.toString()}`;
+        const listUrl = `${getMarketServerBaseUrl()}/api/v1/agent-groups/list?${params.toString()}`;
 
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -615,64 +580,6 @@ export const agentGroupRouter = router({
           cause: error,
           code: 'INTERNAL_SERVER_ERROR',
           message: error instanceof Error ? error.message : 'Failed to get agent group list',
-        });
-      }
-    }),
-
-  /**
-   * Publish agent group
-   * POST /market/agent-group/:identifier/publish
-   */
-  publishAgentGroup: agentGroupWriteProcedure
-    .input(z.object({ identifier: z.string() }))
-    .mutation(async ({ input, ctx }) => {
-      log('publishAgentGroup input: %O', input);
-
-      try {
-        const publishUrl = `${MARKET_BASE_URL}/api/v1/agent-groups/${input.identifier}/publish`;
-
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-
-        const userInfo = ctx.marketUserInfo as TrustedClientUserInfo | undefined;
-        const accessToken = (ctx as { marketOidcAccessToken?: string }).marketOidcAccessToken;
-
-        if (userInfo) {
-          const trustedClientToken = generateTrustedClientToken(userInfo);
-          if (trustedClientToken) {
-            headers['x-lobe-trust-token'] = trustedClientToken;
-          }
-        }
-
-        if (!headers['x-lobe-trust-token'] && accessToken) {
-          headers['Authorization'] = `Bearer ${accessToken}`;
-        }
-
-        const response = await fetch(publishUrl, {
-          headers,
-          method: 'POST',
-        });
-
-        if (!response.ok) {
-          const errorText = await response.text();
-          log(
-            'Publish agent group failed: %s %s - %s',
-            response.status,
-            response.statusText,
-            errorText,
-          );
-          throw new Error(`Failed to publish agent group: ${response.statusText}`);
-        }
-
-        log('Publish agent group success');
-        return { success: true };
-      } catch (error) {
-        log('Error publishing agent group: %O', error);
-        throw new TRPCError({
-          cause: error,
-          code: 'INTERNAL_SERVER_ERROR',
-          message: error instanceof Error ? error.message : 'Failed to publish agent group',
         });
       }
     }),
@@ -773,64 +680,6 @@ export const agentGroupRouter = router({
           cause: error,
           code: 'INTERNAL_SERVER_ERROR',
           message: error instanceof Error ? error.message : 'Failed to publish group',
-        });
-      }
-    }),
-
-  /**
-   * Unpublish agent group
-   * POST /market/agent-group/:identifier/unpublish
-   */
-  unpublishAgentGroup: agentGroupWriteProcedure
-    .input(z.object({ identifier: z.string() }))
-    .mutation(async ({ input, ctx }) => {
-      log('unpublishAgentGroup input: %O', input);
-
-      try {
-        const unpublishUrl = `${MARKET_BASE_URL}/api/v1/agent-groups/${input.identifier}/unpublish`;
-
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-
-        const userInfo = ctx.marketUserInfo as TrustedClientUserInfo | undefined;
-        const accessToken = (ctx as { marketOidcAccessToken?: string }).marketOidcAccessToken;
-
-        if (userInfo) {
-          const trustedClientToken = generateTrustedClientToken(userInfo);
-          if (trustedClientToken) {
-            headers['x-lobe-trust-token'] = trustedClientToken;
-          }
-        }
-
-        if (!headers['x-lobe-trust-token'] && accessToken) {
-          headers['Authorization'] = `Bearer ${accessToken}`;
-        }
-
-        const response = await fetch(unpublishUrl, {
-          headers,
-          method: 'POST',
-        });
-
-        if (!response.ok) {
-          const errorText = await response.text();
-          log(
-            'Unpublish agent group failed: %s %s - %s',
-            response.status,
-            response.statusText,
-            errorText,
-          );
-          throw new Error(`Failed to unpublish agent group: ${response.statusText}`);
-        }
-
-        log('Unpublish agent group success');
-        return { success: true };
-      } catch (error) {
-        log('Error unpublishing agent group: %O', error);
-        throw new TRPCError({
-          cause: error,
-          code: 'INTERNAL_SERVER_ERROR',
-          message: error instanceof Error ? error.message : 'Failed to unpublish agent group',
         });
       }
     }),

@@ -28,7 +28,7 @@ export class ServerSubAgentTransport implements SubAgentTransport {
 
   async execSubAgent(params: ExecSubAgentParams): Promise<ExecSubAgentResult> {
     // Agent share (defensive layer): a share-visitor run's `ctx.agentShareVisitor` is
-    // set from `state.metadata.agentShareVisitor` (see AgentRuntimeService).
+    // set from `state.principal.actor.shareVisitor` (see AgentRuntimeService).
     // `callSubAgent`/`callAgent` children built via `execAgentThreadRun` don't
     // thread the parent's `shareGate` through — they'd otherwise execute with
     // the CREATOR's full, unrestricted tool/file/memory surface. The
@@ -39,7 +39,9 @@ export class ServerSubAgentTransport implements SubAgentTransport {
     if (this.ctx.agentShareVisitor) return shareGateBlockedResult;
     if (!this.ctx.execSubAgent) return fallbackResult('Sub-agent dispatch is not available.');
 
-    return this.ctx.execSubAgent(params);
+    // The executor that builds `params` does not know the run's IM sender;
+    // the child takes the parent's here so both share one bot context.
+    return this.ctx.execSubAgent({ ...params, botContext: this.ctx.botContext });
   }
 
   async execVirtualSubAgent(params: ExecVirtualSubAgentParams): Promise<ExecSubAgentResult> {
@@ -48,6 +50,9 @@ export class ServerSubAgentTransport implements SubAgentTransport {
       return fallbackResult('Virtual sub-agent dispatch is not available.');
     }
 
-    return this.ctx.execVirtualSubAgent(params);
+    return this.ctx.execVirtualSubAgent({
+      ...params,
+      botContext: params.botContext ?? this.ctx.botContext,
+    });
   }
 }

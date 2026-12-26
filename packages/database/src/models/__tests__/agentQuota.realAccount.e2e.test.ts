@@ -17,13 +17,15 @@ import path from 'node:path';
 
 import {
   calibrateCapacity,
-  mapClaudeUsageToReadings,
-  parseClaudeAccountIdentity,
   projectWindows,
   type QuotaAccountIdentity,
   type QuotaLimitReading,
   windowsToCalibrationIntervals,
 } from '@lobechat/heterogeneous-agents/quota';
+import {
+  mapClaudeUsageToReadings,
+  parseClaudeAccountIdentity,
+} from '@lobechat/heterogeneous-agents/quota-sampler';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -101,6 +103,8 @@ describe.skipIf(!RUN)('quota real-account E2E (local DB)', () => {
     const account = await accounts.upsertByIdentity('claude-code', identity, {
       credentialRef: { origin: 'keychain' },
     });
+    expect(account).toBeDefined();
+    if (!account) throw new Error('expected account');
     expect(account.externalAccountId).toBe(identity.externalAccountId);
     expect(account.email).toBe(identity.email);
     expect(account.credentialMode).toBe('referenced');

@@ -5,7 +5,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // serverDatabase middleware calls getServerDB(); stub it (the model mocks
 // ignore the db handle anyway).
 vi.mock('@/database/core/db-adaptor', () => ({
-  getServerDB: vi.fn(() => ({})),
+  getServerDB: vi.fn(function () {
+    return {};
+  }),
 }));
 
 const mockFindById = vi.fn();
@@ -20,15 +22,17 @@ vi.mock('@/database/models/resourceTransferRequest', async (importOriginal) => {
   const actual = await importOriginal<any>();
   return {
     ...actual,
-    ResourceTransferRequestModel: vi.fn(() => ({
-      cancel: mockCancel,
-      decline: mockDecline,
-      findById: mockFindById,
-      findPendingByResource: mockFindPendingByResource,
-      invalidateForResources: mockInvalidate,
-      invalidateRequest: mockInvalidateRequest,
-      listPendingForUser: mockListPendingForUser,
-    })),
+    ResourceTransferRequestModel: vi.fn(function () {
+      return {
+        cancel: mockCancel,
+        decline: mockDecline,
+        findById: mockFindById,
+        findPendingByResource: mockFindPendingByResource,
+        invalidateForResources: mockInvalidate,
+        invalidateRequest: mockInvalidateRequest,
+        listPendingForUser: mockListPendingForUser,
+      };
+    }),
   };
 });
 
@@ -170,15 +174,15 @@ describe('resourceTransferRequestRouter', () => {
       expect(mockInvalidate).toHaveBeenCalledWith('agent', ['agent-1']);
     });
 
-    it('surfaces PRECONDITION_FAILED (and keeps the request pending) when the agent is still shared', async () => {
+    it('keeps the request pending when a share row still exists', async () => {
       mockFindById.mockResolvedValue(pendingRequest);
       mockExecuteAcceptedTransfer.mockRejectedValue(new Error(AGENT_SHARED_TRANSFER_BLOCKED));
 
       await expect(caller.accept({ requestId: 'req-1' })).rejects.toMatchObject({
         code: 'PRECONDITION_FAILED',
       });
-      // Recoverable: the previous owner can disable sharing and the recipient
-      // can retry, so the request must NOT be invalidated.
+      // A paused share still blocks ownership transfer; keep the request
+      // pending so the initiator can cancel it or retry after row removal.
       expect(mockInvalidate).not.toHaveBeenCalled();
       expect(mockInvalidateRequest).not.toHaveBeenCalled();
     });
@@ -313,7 +317,13 @@ describe('resourceTransferRequestRouter', () => {
   });
 
   describe('decline / cancel', () => {
+    const initiatorCaller = resourceTransferRequestRouter.createCaller({
+      ...ctx,
+      userId: initiatorId,
+    });
+
     it('decline resolves through the model as the recipient', async () => {
+      mockFindById.mockResolvedValue(pendingRequest);
       mockDecline.mockResolvedValue({ ...pendingRequest, status: 'declined' });
 
       const result = await caller.decline({ requestId: 'req-1' });
@@ -323,16 +333,19 @@ describe('resourceTransferRequestRouter', () => {
     });
 
     it('cancel maps an already-resolved request to CONFLICT', async () => {
+      mockFindById.mockResolvedValue({ ...pendingRequest, status: 'declined' });
       mockCancel.mockRejectedValue(new Error(TRANSFER_REQUEST_NOT_PENDING));
 
-      await expect(caller.cancel({ requestId: 'req-1' })).rejects.toMatchObject({
+      await expect(initiatorCaller.cancel({ requestId: 'req-1' })).rejects.toMatchObject({
         code: 'CONFLICT',
       });
     });
 
     it('maps an expired request to BAD_REQUEST on cancel and decline', async () => {
+      mockFindById.mockResolvedValue({ ...pendingRequest, status: 'expired' });
+
       mockCancel.mockRejectedValue(new Error(TRANSFER_REQUEST_EXPIRED));
-      await expect(caller.cancel({ requestId: 'req-1' })).rejects.toMatchObject({
+      await expect(initiatorCaller.cancel({ requestId: 'req-1' })).rejects.toMatchObject({
         code: 'BAD_REQUEST',
       });
 
@@ -340,6 +353,27 @@ describe('resourceTransferRequestRouter', () => {
       await expect(caller.decline({ requestId: 'req-1' })).rejects.toMatchObject({
         code: 'BAD_REQUEST',
       });
+    });
+
+    it('hides a missing request, or one the caller is not party to, behind NOT_FOUND', async () => {
+      mockFindById.mockResolvedValue(undefined);
+      await expect(caller.decline({ requestId: 'req-x' })).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      await expect(initiatorCaller.cancel({ requestId: 'req-x' })).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+
+      // The recipient cannot cancel, and the initiator cannot decline.
+      mockFindById.mockResolvedValue(pendingRequest);
+      await expect(caller.cancel({ requestId: 'req-1' })).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      await expect(initiatorCaller.decline({ requestId: 'req-1' })).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      expect(mockCancel).not.toHaveBeenCalled();
+      expect(mockDecline).not.toHaveBeenCalled();
     });
   });
 

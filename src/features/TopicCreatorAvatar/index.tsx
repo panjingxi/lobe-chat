@@ -1,62 +1,47 @@
 'use client';
 
-import { Tooltip } from '@lobehub/ui';
-import { cssVar } from 'antd-style';
+import type { BotSenderMetadata } from '@lobechat/types';
+import { cssVar, Tooltip } from '@lobehub/ui';
 import { memo, type ReactNode } from 'react';
 
 import { useAuthorInfo } from '@/business/client/hooks/useAuthorInfo';
-import Avatar from '@/components/Avatar';
+import { useHasActiveWorkspace } from '@/business/client/hooks/useHasActiveWorkspace';
+import UserAvatar from '@/components/UserAvatar';
 
 /**
- * Resolves a topic creator's profile from the *active workspace* members.
- * `useAuthorInfo` is a business slot: cloud resolves the member profile, the
- * open-source build is a no-op — and it returns `undefined` without an active
- * workspace, so all creator-avatar UI disappears in personal mode.
+ * Prefer the bot-channel initiator over the account that owns the bot.
+ * Ordinary topics resolve their creator from active workspace members; the
+ * open-source business slot returns undefined for those member profiles.
+ * Creator identity is a workspace-only cue, so personal mode ignores the bot
+ * initiator too and the row keeps its own platform icon.
  */
-export const useTopicCreator = (userId?: string) => useAuthorInfo(userId);
+export const useTopicCreator = (userId?: string, botCreator?: BotSenderMetadata | null) => {
+  const author = useAuthorInfo(userId);
+  const hasActiveWorkspace = useHasActiveWorkspace();
+  return botCreator && hasActiveWorkspace
+    ? {
+        avatar: botCreator.avatar,
+        fullName: botCreator.fullName || botCreator.username || botCreator.id,
+      }
+    : author;
+};
 
-interface TopicCreatorAvatarProps {
-  /**
-   * Optional mini node (execution status, bot platform icon, PR marker, …)
-   * overlaid at the avatar's bottom-right corner. The creator stays the
-   * primary visual; the row's own icon shrinks into the badge.
-   */
+/**
+ * Overlays a mini node (status, platform icon, Channel `#`, …) at an avatar's
+ * bottom-right corner, like a Slack/Discord presence badge.
+ */
+export const AvatarCornerBadge = ({
+  children,
+  corner,
+}: {
+  children: ReactNode;
   corner?: ReactNode;
-  /** Size of the avatar in px. */
-  size?: number;
-  /** Creator (author) of the topic. */
-  userId?: string;
-}
-
-/**
- * Round creator avatar for a workspace topic row's leading icon slot — it
- * replaces the default `#` placeholder so the shared list reads like a
- * conversation list. Renders nothing when the creator doesn't resolve
- * (personal mode / unknown member).
- */
-const TopicCreatorAvatar = memo<TopicCreatorAvatarProps>(({ userId, size = 20, corner }) => {
-  const author = useTopicCreator(userId);
-
-  if (!author) return null;
-
-  const avatar = (
-    <Tooltip title={author.fullName}>
-      <Avatar
-        avatar={author.avatar ?? undefined}
-        name={author.fullName ?? undefined}
-        shape={'circle'}
-        size={size}
-        style={{ flex: 'none' }}
-        title={author.fullName ?? undefined}
-      />
-    </Tooltip>
-  );
-
-  if (!corner) return avatar;
+}) => {
+  if (!corner) return children;
 
   return (
     <span style={{ display: 'inline-flex', lineHeight: 0, position: 'relative' }}>
-      {avatar}
+      {children}
       <span
         style={{
           alignItems: 'center',
@@ -90,7 +75,47 @@ const TopicCreatorAvatar = memo<TopicCreatorAvatarProps>(({ userId, size = 20, c
       </span>
     </span>
   );
-});
+};
+
+interface TopicCreatorAvatarProps {
+  botCreator?: BotSenderMetadata | null;
+  /**
+   * Optional mini node (execution status, bot platform icon, PR marker, …)
+   * overlaid at the avatar's bottom-right corner. The creator stays the
+   * primary visual; the row's own icon shrinks into the badge.
+   */
+  corner?: ReactNode;
+  /** Size of the avatar in px. */
+  size?: number;
+  /** Creator (author) of the topic. */
+  userId?: string;
+}
+
+/**
+ * Round creator avatar for a topic row, with an optional status/platform badge.
+ * Renders nothing when neither a bot initiator nor a workspace member resolves.
+ */
+const TopicCreatorAvatar = memo<TopicCreatorAvatarProps>(
+  ({ userId, size = 20, corner, botCreator }) => {
+    const author = useTopicCreator(userId, botCreator);
+
+    if (!author) return null;
+
+    const avatar = (
+      <Tooltip title={author.fullName}>
+        <UserAvatar
+          avatar={author.avatar}
+          name={author.fullName}
+          shape={'circle'}
+          size={size}
+          style={{ flex: 'none' }}
+        />
+      </Tooltip>
+    );
+
+    return <AvatarCornerBadge corner={corner}>{avatar}</AvatarCornerBadge>;
+  },
+);
 
 TopicCreatorAvatar.displayName = 'TopicCreatorAvatar';
 

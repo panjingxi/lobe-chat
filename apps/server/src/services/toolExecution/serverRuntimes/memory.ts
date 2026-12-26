@@ -4,35 +4,41 @@ import {
   type MemoryRuntimeService,
 } from '@lobechat/builtin-tool-memory/executionRuntime';
 import { BRANDING_PROVIDER, ENABLE_BUSINESS_FEATURES } from '@lobechat/business-const';
-import {
-  DEFAULT_USER_MEMORY_EMBEDDING_MODEL_ITEM,
-  MEMORY_SEARCH_TOP_K_LIMITS,
-} from '@lobechat/const';
+import { DEFAULT_USER_MEMORY_EMBEDDING_MODEL_ITEM } from '@lobechat/const';
 import type { LobeChatDatabase } from '@lobechat/database';
 import type {
   ActivityMemoryItemSchema,
   AddIdentityActionSchema,
   ContextMemoryItemSchema,
-  ExperienceMemoryItemSchema,
   PreferenceMemoryItemSchema,
   RemoveIdentityActionSchema,
-  UpdateIdentityActionSchema,
+  RemoveMemoryAction,
+  UpdateActivityToolParsed,
+  UpdateContextToolParsed,
+  UpdateIdentityToolInputSchema,
+  UpdatePreferenceToolParsed,
 } from '@lobechat/memory-user-memory/schemas';
 import type {
   AddActivityMemoryResult,
   AddContextMemoryResult,
-  AddExperienceMemoryResult,
   AddIdentityMemoryResult,
   AddPreferenceMemoryResult,
   QueryTaxonomyOptionsParams,
   QueryTaxonomyOptionsResult,
+  RemoveActivityMemoryResult,
+  RemoveContextMemoryResult,
   RemoveIdentityMemoryResult,
+  RemovePreferenceMemoryResult,
   SearchMemoryParams,
   SearchMemoryResult,
   SpendOrigin,
+  UpdateActivityMemoryResult,
+  UpdateContextMemoryResult,
   UpdateIdentityMemoryResult,
+  UpdatePreferenceMemoryResult,
 } from '@lobechat/types';
-import { LayersEnum, RequestTrigger, toAgentShareVisitorIds } from '@lobechat/types';
+import { LayersEnum } from '@lobechat/types';
+import { errorTextFrom } from '@lobechat/utils';
 import { eq } from 'drizzle-orm';
 import type { z } from 'zod';
 
@@ -49,6 +55,7 @@ import {
   initModelRuntimeFromDB,
   initModelRuntimeWithUserPayload,
 } from '@/server/modules/ModelRuntime';
+import { AgentEvalMemoryService } from '@/server/services/agentEvalMemory';
 import {
   emitToolOutcomeSafely,
   resolveToolOutcomeScope,
@@ -58,38 +65,38 @@ import { createFtsSearchRepo } from '@/server/services/ftsSearch';
 import { recordUserMemoryLexicalSearchDecision } from '@/server/services/ftsSearch/observability';
 import type { UserMemoryEmbeddingRuntime } from '@/server/services/memory/userMemory/embedding';
 import { embedUserMemoryTexts } from '@/server/services/memory/userMemory/embedding';
-import { normalizeSearchMemoryParams } from '@/server/services/memory/userMemory/searchParams';
+import {
+  updateActivityMemoryEntry,
+  updateContextMemoryEntry,
+  updatePreferenceMemoryEntry,
+  type UserMemoryTextEmbedder,
+} from '@/server/services/memory/userMemory/layerWrite';
+import {
+  normalizeSearchMemoryParams,
+  resolveMemorySearchTopK,
+} from '@/server/services/memory/userMemory/searchParams';
 
 import type { ToolExecutionMemoryEmbeddingRuntime } from '../types';
+import { buildToolSpendOrigin } from './spendOrigin';
 import type { ServerRuntimeRegistration } from './types';
 
 type MemoryEffort = 'high' | 'low' | 'medium';
 
+/** The context, preference and activity layers, which share the same update/remove shape. */
+interface LayerWriteTarget {
+  /** Result key carrying the layer row id, e.g. `contextId`. */
+  idKey: 'activityId' | 'contextId' | 'preferenceId';
+  /** Capitalized layer name used in API names and messages, e.g. `Context`. */
+  layer: 'Activity' | 'Context' | 'Preference';
+}
+
+const CONTEXT_TARGET: LayerWriteTarget = { idKey: 'contextId', layer: 'Context' };
+const PREFERENCE_TARGET: LayerWriteTarget = { idKey: 'preferenceId', layer: 'Preference' };
+const ACTIVITY_TARGET: LayerWriteTarget = { idKey: 'activityId', layer: 'Activity' };
+
 const normalizeMemoryEffort = (value: unknown): MemoryEffort => {
   if (value === 'low' || value === 'medium' || value === 'high') return value;
   return 'medium';
-};
-
-const applySearchLimitsByEffort = (
-  effort: MemoryEffort,
-  requested: {
-    activities: number;
-    contexts: number;
-    experiences: number;
-    identities: number;
-    preferences: number;
-  },
-) => {
-  const limit = MEMORY_SEARCH_TOP_K_LIMITS[effort];
-  const identityLimit = effort === 'high' ? 4 : effort === 'low' ? 1 : 2;
-
-  return {
-    activities: Math.min(requested.activities, limit.activities),
-    contexts: Math.min(requested.contexts, limit.contexts),
-    experiences: Math.min(requested.experiences, limit.experiences),
-    identities: Math.min(requested.identities, identityLimit),
-    preferences: Math.min(requested.preferences, limit.preferences),
-  };
 };
 
 const getEmbeddingRuntime = async (
@@ -132,7 +139,7 @@ const createEmbedder = (
   };
 };
 
-class MemoryServerRuntimeService implements MemoryRuntimeService {
+export class MemoryServerRuntimeService implements MemoryRuntimeService {
   private agentId?: string;
   private emitOutcome?: typeof emitToolOutcomeSafely;
   private messageId?: string;
@@ -194,6 +201,8 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
     summary: string;
     toolAction: string;
   }) => {
+    // Eval trials and fixture seeding run without an outcome emitter.
+    if (!this.emitOutcome) return;
     const { scope, scopeKey } = resolveToolOutcomeScope({
       agentId: this.agentId,
       taskId: this.taskId,
@@ -264,19 +273,7 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
     });
 
     const effectiveEffort = normalizeMemoryEffort(normalizedParams.effort ?? this.memoryEffort);
-    const effortDefaults = MEMORY_SEARCH_TOP_K_LIMITS[effectiveEffort];
-
-    const requestedLimits = {
-      activities: normalizedParams.topK?.activities ?? effortDefaults.activities,
-      contexts: normalizedParams.topK?.contexts ?? effortDefaults.contexts,
-      experiences: normalizedParams.topK?.experiences ?? effortDefaults.experiences,
-      identities:
-        normalizedParams.topK?.identities ??
-        (effectiveEffort === 'high' ? 4 : effectiveEffort === 'low' ? 1 : 2),
-      preferences: normalizedParams.topK?.preferences ?? effortDefaults.preferences,
-    };
-
-    const effortConstrainedLimits = applySearchLimitsByEffort(effectiveEffort, requestedLimits);
+    const effortConstrainedLimits = resolveMemorySearchTopK(effectiveEffort, normalizedParams);
     return this.memoryModel.searchMemory(
       { ...normalizedParams, queries: normalizedQueries, topK: effortConstrainedLimits },
       queryEmbeddings,
@@ -348,14 +345,14 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
     } catch (error) {
       await this.emitUserMemoryOutcome({
         apiName: 'addContextMemory',
-        errorReason: (error as Error).message,
+        errorReason: errorTextFrom(error),
         status: 'failed',
         summary: 'Memory tool failed to save contextual memory.',
         toolAction: 'create',
       });
 
       return {
-        message: `Failed to save memory: ${(error as Error).message}`,
+        message: `Failed to save memory: ${errorTextFrom(error)}`,
         success: false,
       };
     }
@@ -427,87 +424,14 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
     } catch (error) {
       await this.emitUserMemoryOutcome({
         apiName: 'addActivityMemory',
-        errorReason: (error as Error).message,
+        errorReason: errorTextFrom(error),
         status: 'failed',
         summary: 'Memory tool failed to save activity memory.',
         toolAction: 'create',
       });
 
       return {
-        message: `Failed to save memory: ${(error as Error).message}`,
-        success: false,
-      };
-    }
-  };
-
-  addExperienceMemory = async (
-    input: z.infer<typeof ExperienceMemoryItemSchema>,
-  ): Promise<AddExperienceMemoryResult> => {
-    try {
-      const { agentRuntime, embeddingModel } = await getEmbeddingRuntime(
-        this.serverDB,
-        this.userId,
-        this.workspaceId,
-      );
-      const embed = createEmbedder(agentRuntime, embeddingModel, this.userId, this.spendOrigin);
-
-      const summaryEmbedding = await embed(input.summary);
-      const detailsEmbedding = await embed(input.details);
-      const situationVector = await embed(input.withExperience.situation);
-      const actionVector = await embed(input.withExperience.action);
-      const keyLearningVector = await embed(input.withExperience.keyLearning);
-
-      const { experience, memory } = await this.memoryModel.createExperienceMemory({
-        details: input.details || '',
-        detailsEmbedding,
-        experience: {
-          action: input.withExperience.action ?? null,
-          actionVector: actionVector ?? null,
-          keyLearning: input.withExperience.keyLearning ?? null,
-          keyLearningVector: keyLearningVector ?? null,
-          metadata: {},
-          possibleOutcome: input.withExperience.possibleOutcome ?? null,
-          reasoning: input.withExperience.reasoning ?? null,
-          scoreConfidence: input.withExperience.scoreConfidence ?? null,
-          situation: input.withExperience.situation ?? null,
-          situationVector: situationVector ?? null,
-          tags: input.tags ?? [],
-          type: input.memoryType,
-        },
-        memoryCategory: input.memoryCategory,
-        memoryLayer: LayersEnum.Experience,
-        memoryType: input.memoryType,
-        summary: input.summary,
-        summaryEmbedding,
-        title: input.title,
-      });
-
-      await this.emitUserMemoryOutcome({
-        apiName: 'addExperienceMemory',
-        objectId: memory.id,
-        relation: 'created',
-        status: 'succeeded',
-        summary: 'Memory tool saved experience memory.',
-        toolAction: 'create',
-      });
-
-      return {
-        experienceId: experience.id,
-        memoryId: memory.id,
-        message: 'Memory saved successfully',
-        success: true,
-      };
-    } catch (error) {
-      await this.emitUserMemoryOutcome({
-        apiName: 'addExperienceMemory',
-        errorReason: (error as Error).message,
-        status: 'failed',
-        summary: 'Memory tool failed to save experience memory.',
-        toolAction: 'create',
-      });
-
-      return {
-        message: `Failed to save memory: ${(error as Error).message}`,
+        message: `Failed to save memory: ${errorTextFrom(error)}`,
         success: false,
       };
     }
@@ -585,14 +509,14 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
     } catch (error) {
       await this.emitUserMemoryOutcome({
         apiName: 'addIdentityMemory',
-        errorReason: (error as Error).message,
+        errorReason: errorTextFrom(error),
         status: 'failed',
         summary: 'Memory tool failed to save identity memory.',
         toolAction: 'create',
       });
 
       return {
-        message: `Failed to save identity memory: ${(error as Error).message}`,
+        message: `Failed to save identity memory: ${errorTextFrom(error)}`,
         success: false,
       };
     }
@@ -662,21 +586,21 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
     } catch (error) {
       await this.emitUserMemoryOutcome({
         apiName: 'addPreferenceMemory',
-        errorReason: (error as Error).message,
+        errorReason: errorTextFrom(error),
         status: 'failed',
         summary: 'Memory tool failed to save a user preference.',
         toolAction: 'create',
       });
 
       return {
-        message: `Failed to save memory: ${(error as Error).message}`,
+        message: `Failed to save memory: ${errorTextFrom(error)}`,
         success: false,
       };
     }
   };
 
   updateIdentityMemory = async (
-    input: z.infer<typeof UpdateIdentityActionSchema>,
+    input: z.output<typeof UpdateIdentityToolInputSchema>,
   ): Promise<UpdateIdentityMemoryResult> => {
     try {
       const { agentRuntime, embeddingModel } = await getEmbeddingRuntime(
@@ -766,6 +690,7 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
         identity: Object.keys(identityPayload).length > 0 ? identityPayload : undefined,
         identityId: input.id,
         mergeStrategy: input.mergeStrategy,
+        preserveOmittedFields: true,
       });
 
       if (!updated) {
@@ -801,7 +726,7 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
     } catch (error) {
       await this.emitUserMemoryOutcome({
         apiName: 'updateIdentityMemory',
-        errorReason: (error as Error).message,
+        errorReason: errorTextFrom(error),
         objectId: input.id,
         relation: 'updated',
         status: 'failed',
@@ -810,7 +735,7 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
       });
 
       return {
-        message: `Failed to update identity memory: ${(error as Error).message}`,
+        message: `Failed to update identity memory: ${errorTextFrom(error)}`,
         success: false,
       };
     }
@@ -856,7 +781,7 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
     } catch (error) {
       await this.emitUserMemoryOutcome({
         apiName: 'removeIdentityMemory',
-        errorReason: (error as Error).message,
+        errorReason: errorTextFrom(error),
         objectId: input.id,
         relation: 'removed',
         status: 'failed',
@@ -865,15 +790,156 @@ class MemoryServerRuntimeService implements MemoryRuntimeService {
       });
 
       return {
-        message: `Failed to remove identity memory: ${(error as Error).message}`,
+        message: `Failed to remove identity memory: ${errorTextFrom(error)}`,
         success: false,
       };
     }
   };
+
+  private createToolEmbedder = async (): Promise<UserMemoryTextEmbedder> => {
+    const { agentRuntime, embeddingModel } = await getEmbeddingRuntime(
+      this.serverDB,
+      this.userId,
+      this.workspaceId,
+    );
+    return createEmbedder(agentRuntime, embeddingModel, this.userId, this.spendOrigin);
+  };
+
+  /** Shared flow of update/remove for the context, preference and activity layers. */
+  private writeLayerMemory = async (options: {
+    action: 'remove' | 'update';
+    id: string;
+    reason?: string;
+    target: LayerWriteTarget;
+    write: () => Promise<boolean>;
+  }): Promise<
+    UpdateContextMemoryResult &
+      UpdatePreferenceMemoryResult &
+      UpdateActivityMemoryResult & { reason?: string }
+  > => {
+    const { action, id, reason, target } = options;
+    const apiName = `${action}${target.layer}Memory`;
+    const noun = `${target.layer.toLowerCase()} memory`;
+    const pastTense = action === 'update' ? 'updated' : 'removed';
+
+    try {
+      const done = await options.write();
+
+      if (!done) {
+        await this.emitUserMemoryOutcome({
+          apiName,
+          objectId: id,
+          relation: 'missing',
+          status: 'failed',
+          summary: `Memory tool could not find ${noun} to ${action}.`,
+          toolAction: action,
+        });
+
+        return { message: `${target.layer} memory not found`, success: false };
+      }
+
+      await this.emitUserMemoryOutcome({
+        apiName,
+        objectId: id,
+        relation: pastTense,
+        status: 'succeeded',
+        summary: `Memory tool ${pastTense} ${noun}.`,
+        toolAction: action,
+      });
+
+      return {
+        [target.idKey]: id,
+        message: `${target.layer} memory ${pastTense} successfully`,
+        ...(reason !== undefined ? { reason } : {}),
+        success: true,
+      };
+    } catch (error) {
+      await this.emitUserMemoryOutcome({
+        apiName,
+        errorReason: errorTextFrom(error),
+        objectId: id,
+        relation: pastTense,
+        status: 'failed',
+        summary: `Memory tool failed to ${action} ${noun}.`,
+        toolAction: action,
+      });
+
+      return {
+        message: `Failed to ${action} ${noun}: ${errorTextFrom(error)}`,
+        success: false,
+      };
+    }
+  };
+
+  updateContextMemory = async (
+    input: UpdateContextToolParsed,
+  ): Promise<UpdateContextMemoryResult> =>
+    this.writeLayerMemory({
+      action: 'update',
+      id: input.id,
+      target: CONTEXT_TARGET,
+      write: async () =>
+        updateContextMemoryEntry(this.memoryModel, await this.createToolEmbedder(), input),
+    });
+
+  removeContextMemory = async (input: RemoveMemoryAction): Promise<RemoveContextMemoryResult> =>
+    this.writeLayerMemory({
+      action: 'remove',
+      id: input.id,
+      reason: input.reason,
+      target: CONTEXT_TARGET,
+      write: () => this.memoryModel.removeContextEntry(input.id),
+    });
+
+  updatePreferenceMemory = async (
+    input: UpdatePreferenceToolParsed,
+  ): Promise<UpdatePreferenceMemoryResult> =>
+    this.writeLayerMemory({
+      action: 'update',
+      id: input.id,
+      target: PREFERENCE_TARGET,
+      write: async () =>
+        updatePreferenceMemoryEntry(this.memoryModel, await this.createToolEmbedder(), input),
+    });
+
+  removePreferenceMemory = async (
+    input: RemoveMemoryAction,
+  ): Promise<RemovePreferenceMemoryResult> =>
+    this.writeLayerMemory({
+      action: 'remove',
+      id: input.id,
+      reason: input.reason,
+      target: PREFERENCE_TARGET,
+      write: () => this.memoryModel.removePreferenceEntry(input.id),
+    });
+
+  updateActivityMemory = async (
+    input: UpdateActivityToolParsed,
+  ): Promise<UpdateActivityMemoryResult> =>
+    this.writeLayerMemory({
+      action: 'update',
+      id: input.id,
+      target: ACTIVITY_TARGET,
+      write: async () =>
+        updateActivityMemoryEntry(this.memoryModel, await this.createToolEmbedder(), input),
+    });
+
+  removeActivityMemory = async (input: RemoveMemoryAction): Promise<RemoveActivityMemoryResult> =>
+    this.writeLayerMemory({
+      action: 'remove',
+      id: input.id,
+      reason: input.reason,
+      target: ACTIVITY_TARGET,
+      write: () => this.memoryModel.removeActivityEntry(input.id),
+    });
 }
 
 export const memoryRuntime: ServerRuntimeRegistration = {
   factory: async (context) => {
+    // Memory and its embedding provider are account-scoped, not conversation-scoped.
+    if (context.agentShareVisitor?.visitorScope) {
+      throw new Error('Memory is unavailable for this run');
+    }
     if (!context.serverDB) {
       throw new Error('serverDB is required for Memory execution');
     }
@@ -881,7 +947,27 @@ export const memoryRuntime: ServerRuntimeRegistration = {
       throw new Error('userId is required for Memory execution');
     }
 
-    // Resolve memoryEffort from user settings
+    // An eval attempt reads and writes only its own Memory entries. An attempt
+    // without a reference must fail rather than fall back to the caller's
+    // memories, and the reference is checked against this exact topic / thread.
+    if (context.isEval && !context.evalMemory) {
+      throw new Error('Eval Memory requires an initialized attempt reference');
+    }
+    if (context.evalMemory) {
+      const service = await new AgentEvalMemoryService(
+        context.serverDB,
+        context.userId,
+        context.workspaceId,
+      ).runtime({
+        context,
+        // An eval attempt uses its Agent's effort setting.
+        memoryEffort: normalizeMemoryEffort(context.memoryEffort),
+        memoryEmbeddingRuntime: context.memoryEmbeddingRuntime,
+        reference: context.evalMemory,
+      });
+      return new MemoryExecutionRuntime({ service, toolPermission: context.memoryToolPermission });
+    }
+
     let memoryEffort: MemoryEffort = 'medium';
     try {
       const userSettingsRow = await context.serverDB.query.userSettings.findFirst({
@@ -913,14 +999,7 @@ export const memoryRuntime: ServerRuntimeRegistration = {
       memoryModel,
       operationId: context.operationId,
       serverDB: context.serverDB,
-      // Projected fields only — `context.agentShareVisitor` also carries the
-      // run's tool/memory permissions, which have no place in billing metadata.
-      spendOrigin: context.agentShareVisitor
-        ? {
-            agentShare: toAgentShareVisitorIds(context.agentShareVisitor),
-            trigger: RequestTrigger.AgentShare,
-          }
-        : undefined,
+      spendOrigin: buildToolSpendOrigin(context),
       taskId: context.taskId,
       toolCallId: context.toolCallId,
       topicId: context.topicId,

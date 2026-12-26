@@ -20,12 +20,10 @@ export const finish =
     // re-trigger after completion. Best-effort — the adapter swallows failures.
     await transports.operationStore?.clearRunningMark();
 
-    // Publish the execution-complete stream event. `finalState.messages` +
-    // tool-set fields are stripped centrally inside the sink adapter, so this
-    // call site stays unaware.
+    // State snapshots are opt-in; internal done events always retain the state.
     await transports.stream.publishEvent({
       data: {
-        finalState: { ...state, status: 'done' },
+        ...(state.host?.includeFinalState === true && { finalState: { ...state, status: 'done' } }),
         phase: 'execution_complete',
         reason,
         reasonDetail,
@@ -37,6 +35,9 @@ export const finish =
     const newState = structuredClone(state);
     newState.lastModified = new Date().toISOString();
     newState.status = 'done';
+    // The reason only lives on this step's `done` event; the server derives the
+    // operation's completion reason from state alone, so keep it there.
+    if (reason === 'tool_name_unresolved') newState.stoppedByUnresolvedToolNames = true;
 
     const events: AgentEvent[] = [{ finalState: newState, reason, reasonDetail, type: 'done' }];
 

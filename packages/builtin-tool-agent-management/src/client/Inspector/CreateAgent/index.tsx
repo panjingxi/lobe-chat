@@ -1,13 +1,11 @@
 'use client';
 
-import { DEFAULT_AVATAR } from '@lobechat/const';
 import type { BuiltinInspectorProps } from '@lobechat/types';
-import { Flexbox } from '@lobehub/ui';
-import { Avatar } from '@lobehub/ui/base-ui';
-import { createStaticStyles, cx, useTheme } from 'antd-style';
+import { createStaticStyles, cx, Flexbox, useTheme } from '@lobehub/ui';
 import { memo } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import AgentAvatar from '@/components/AgentAvatar';
 import { highlightTextStyles, shinyTextStyles } from '@/styles';
 
 import type { CreateAgentParams } from '../../../types';
@@ -33,7 +31,6 @@ export const CreateAgentInspector = memo<BuiltinInspectorProps<CreateAgentParams
 
     const title = args?.title || partialArgs?.title;
     const avatar = args?.avatar || partialArgs?.avatar;
-    const backgroundColor = args?.backgroundColor || partialArgs?.backgroundColor;
 
     if (isArgumentsStreaming && !title) {
       return (
@@ -50,9 +47,9 @@ export const CreateAgentInspector = memo<BuiltinInspectorProps<CreateAgentParams
         <span className={cx(styles.title, isArgumentsStreaming && shinyTextStyles.shinyText)}>
           {t('builtins.lobe-agent-management.inspector.createAgent.title')}
         </span>
-        <Avatar
-          avatar={avatar || DEFAULT_AVATAR}
-          background={backgroundColor || theme.colorBgContainer}
+        <AgentAvatar
+          avatar={avatar}
+          background={theme.colorBgContainer}
           shape={'square'}
           size={24}
           title={title || undefined}

@@ -3,6 +3,12 @@ import { type StateCreator } from 'zustand';
 
 import { isSelectableRole } from '../../../MessageForward/selectableRoles';
 import { type State } from '../../initialState';
+import { collectSteerChains } from '../data/steerChains';
+
+const selectableRowIds = (slice: State['displayMessages'], all: State['displayMessages']) => {
+  const { hostOf } = collectSteerChains(all);
+  return slice.filter((m) => isSelectableRole(m.role) && !hostOf.has(m.id)).map((m) => m.id);
+};
 
 export interface MessageEditingAction {
   /**
@@ -26,6 +32,11 @@ export interface MessageEditingAction {
    * when no target is given. Mirrors WeChat's "选择到这里".
    */
   selectToHere: (targetId?: string) => void;
+  /**
+   * Mark a message (possibly nested inside a folded workflow or process fold)
+   * to be revealed once its owning row mounts.
+   */
+  setRevealTarget: (messageId: string | undefined) => void;
   /**
    * Toggle message editing state
    */
@@ -95,10 +106,7 @@ export const messageEditingSlice: StateCreator<
 
     const [lo, hi] =
       anchorIndex <= targetIndex ? [anchorIndex, targetIndex] : [targetIndex, anchorIndex];
-    const rangeIds = displayMessages
-      .slice(lo, hi + 1)
-      .filter((m) => isSelectableRole(m.role))
-      .map((m) => m.id);
+    const rangeIds = selectableRowIds(displayMessages.slice(lo, hi + 1), displayMessages);
 
     const next = new Set(selectedMessageIds);
     for (const rangeId of rangeIds) next.add(rangeId);
@@ -113,12 +121,17 @@ export const messageEditingSlice: StateCreator<
       : displayMessages.length - 1;
     if (anchorIndex < 0) return;
 
-    const ids = displayMessages
-      .slice(0, anchorIndex + 1)
-      .filter((m) => isSelectableRole(m.role))
-      .map((m) => m.id);
+    const ids = selectableRowIds(displayMessages.slice(0, anchorIndex + 1), displayMessages);
 
     set({ selectedMessageIds: ids }, false, 'selectToHere');
+  },
+  setRevealTarget: (messageId) => {
+    if (!messageId) {
+      set({ revealTarget: undefined }, false, 'setRevealTarget/clear');
+      return;
+    }
+    const nextNonce = (get().revealTarget?.nonce ?? 0) + 1;
+    set({ revealTarget: { messageId, nonce: nextNonce } }, false, 'setRevealTarget');
   },
   toggleMessageEditing: (id, editing) => {
     set(
